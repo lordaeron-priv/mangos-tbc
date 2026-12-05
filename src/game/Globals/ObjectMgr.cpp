@@ -937,7 +937,7 @@ void ObjectMgr::LoadCreatureClassLvlStats()
             // cCLS.BaseHealth -= std::min(cCLS.BaseHealth, std::max(0u, (uint32)Unit::GetHealthBonusFromStamina(cCLS.Stamina)));
             cCLS.BaseMana -= std::min(cCLS.BaseMana, std::max(0u, (uint32)Unit::GetManaBonusFromIntellect(cCLS.Intellect)));
             // cCLS.BaseMeleeAttackPower -= std::min(cCLS.BaseMeleeAttackPower, std::max(0.f, float(cCLS.Strength >= 10 ? (cCLS.Strength - 10) * 2 : 0)));
-            cCLS.BaseRangedAttackPower -= std::min(cCLS.BaseRangedAttackPower, std::max(0.f, float(cCLS.Agility >= 10 ? (cCLS.Agility - 10) : 0)));
+            // cCLS.BaseRangedAttackPower -= std::min(cCLS.BaseRangedAttackPower, std::max(0.f, float(cCLS.Agility >= 10 ? (cCLS.Agility - 10) : 0)));
             cCLS.BaseArmor -= std::min(cCLS.BaseArmor, std::max(0u, cCLS.Agility * 2));
         }
         ++storedRow;
@@ -2736,9 +2736,9 @@ void ObjectMgr::LoadGameObjectTemplateAddons()
 
 		GameObjectTemplateAddon& gameObjectAddon = m_gameobjectAddonTemplates[entry];
 
-		for (uint32 i = 1; i < gameObjectAddon.artKits.size(); ++i)
+        for (uint32 i = 0; i < gameObjectAddon.artKits.size(); ++i)
 		{
-			uint32 artKitID = fields[i].GetUInt32();
+            uint32 artKitID = fields[i + 1].GetUInt32();
 			if (!artKitID)
 				continue;
 
@@ -6627,7 +6627,7 @@ void ObjectMgr::ReturnOrDeleteOldMails(bool serverUp)
 
         Player* pl = nullptr;
         if (serverUp)
-            pl = GetPlayer(m->receiverGuid);
+            pl = GetPlayer(m->receiverGuid, false);
         if (pl)
         {
             // this code will run very improbably (the time is between 4 and 5 am, in game is online a player, who has old mail
@@ -7203,6 +7203,18 @@ AreaTrigger const* ObjectMgr::GetMapEntranceTrigger(uint32 Map) const
     return compareTrigger;
 }
 
+/**
+ * Lists the areatriggers which teleport players to the given map
+ */
+std::vector<uint32> ObjectMgr::GetMapEntranceTriggers(uint32 mapId) const
+{
+    std::vector<uint32> triggers;
+    for (const auto& mAreaTrigger : mAreaTriggers)
+        if (mAreaTrigger.second.target_mapId == mapId)
+            triggers.push_back(mAreaTrigger.first);
+    return triggers;
+}
+
 void ObjectMgr::PackGroupIds()
 {
     // this routine renumbers groups in such a way so they start from 1 and go up
@@ -7613,10 +7625,9 @@ std::vector<uint32> ObjectMgr::LoadGameobjectInfo()
             {
                 if (goInfo->trap.lockId)
                     CheckGOLockId(goInfo, goInfo->trap.lockId, 0);
-                /* disable check for while, too many nonexistent spells
+
                 if (goInfo->trap.spellId)                   // spell
-                    CheckGOSpellId(goInfo,goInfo->trap.spellId,3);
-                */
+                    CheckGOSpellId(goInfo, goInfo->trap.spellId, 3);
                 break;
             }
             case GAMEOBJECT_TYPE_CHAIR:                     // 7

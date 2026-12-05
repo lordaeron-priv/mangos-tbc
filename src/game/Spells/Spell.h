@@ -512,6 +512,7 @@ class Spell
         SpellCastResult CheckRange(bool strict);
         SpellCastResult CheckPower(bool strict);
         SpellCastResult CheckCasterAuras(uint32& param1) const;
+        bool HasAuraToDispel(Unit const* target) const;     // true when a dispel effect of the spell removes an aura of the unit it hits
 
         bool CheckSpellCancelsAuraEffect(AuraType auraType, uint32& param1) const;
         bool CheckSpellCancelsCharm(uint32& param1) const;
@@ -569,6 +570,7 @@ class Spell
         void SendSpellGo();
         void SendSpellCooldown();
         void SendInterrupted(SpellCastResult result) const;
+        void SendSpellFailedOther(SpellCastResult result) const;
         void SendChannelUpdate(uint32 time, uint32 lastTick = 0) const;
         void SendChannelStart(uint32 duration);
 
@@ -918,7 +920,6 @@ class Spell
         // Spell trigger system
         //******************************************
         bool   m_canTrigger;                                // Can start trigger (m_IsTriggeredSpell can`t use for this)
-        uint8  m_negativeEffectMask;                        // Use for avoid sent negative spell procs for additional positive effects only targets
         void prepareDataForTriggerSystem();
         void PrepareMasksForProcSystem(uint8 effectMask, uint32& procAttacker, uint32& procVictim, WorldObject* caster, WorldObject* target);
 
@@ -969,6 +970,7 @@ class Spell
         bool IsAliveUnitPresentInTargetList();
         bool IsValidDeadOrAliveTarget(Unit const* unit) const;
         SpellCastResult CanOpenLock(SpellEffectIndex effIndex, uint32 lockid, SkillType& skillId, int32& reqSkillValue, int32& skillValue);
+        bool IsOpenLockEffectTarget(GameObject const* go) const;
         void ProcSpellAuraTriggers();
         bool CanExecuteTriggersOnHit(uint8 effMask, SpellEntry const* triggeredByAura, bool auraTarget) const;
         // -------------------------------------------

@@ -535,6 +535,7 @@ Player::Player(WorldSession* session): Unit(), m_taxiTracker(*this), m_mover(thi
     // group is initialized in the reference constructor
     SetGroupInvite(nullptr);
     m_groupUpdateMask = 0;
+    m_groupListPending = false;
 
     duel = nullptr;
 
@@ -552,6 +553,7 @@ Player::Player(WorldSession* session): Unit(), m_taxiTracker(*this), m_mover(thi
     m_cameraVisit = 0;
     m_bHasBeenAliveAtDelayedTeleport = true;                // overwrite always at setup teleport data, so not used infact
     m_teleport_options = 0;
+    m_teleportTriggerId = 0;
 
     m_needsZoneUpdate = false;
 
@@ -1442,7 +1444,7 @@ void Player::Update(const uint32 diff)
     SetCanDelayTeleport(false);
 
     if (IsHasDelayedTeleport() && m_semaphoreTeleport_Near)
-        TeleportTo(m_teleport_dest, m_teleport_options);
+        TeleportToDelayedDest();
 
     time_t now = time(nullptr);
 
@@ -1611,7 +1613,7 @@ void Player::Update(const uint32 diff)
         pet->Unsummon(PET_SAVE_REAGENTS, this);
 
     if (IsHasDelayedTeleport() && !m_semaphoreTeleport_Near)
-        TeleportTo(m_teleport_dest, m_teleport_options);
+        TeleportToDelayedDest();
     // a teleport delayed by a living player is not done once it died: it is dropped with its transport
     else if (m_bHasDelayedTeleport && !IsHasDelayedTeleport())
     {
@@ -2146,6 +2148,7 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
                 m_teleport_dest = WorldLocation(mapid, x, y, z, orientation);
                 m_teleport_options = options;
                 m_teleportTransport = transport ? transport->GetObjectGuid() : ObjectGuid();
+                m_teleportTriggerId = (at && !assignedAreaTrigger) ? at->entry : 0;
                 // the delayed teleport may be done in the thread of another map: the world position is taken here, where the
                 // caller can read the transport
                 if (transport)
@@ -2165,10 +2168,8 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
             // remove player from battleground on far teleport (when changing maps)
             if (BattleGround const* bg = GetBattleGround())
             {
-                // Note: at battleground join battleground id set before teleport
-                // and we already will found "current" battleground
-                // just need check that this is targeted map or leave
-                if (bg->GetMapId() != mapid)
+                // Note: a player accepting another battleground already has the id of the new one and has left this one
+                if (bg->GetInstanceId() == GetBattleGroundId() && bg->GetMapId() != mapid)
                     LeaveBattleground(false);               // don't teleport to entry point
             }
 
@@ -2233,6 +2234,7 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
 
             m_teleport_dest = WorldLocation(mapid, final_x, final_y, final_z, final_o);
             m_teleportTransport = targetTransportGuid;
+            m_teleportTriggerId = (at && !assignedAreaTrigger) ? at->entry : 0;
             SetFallInformation(0, worldDest.z);
             // if the player is saved before worldport ack (at logout for example)
             // this will be used instead of the current location in SaveToDB
@@ -2277,6 +2279,29 @@ bool Player::TeleportToBGEntryPoint()
     return TeleportTo(m_bgData.joinPos);
 }
 
+bool Player::TeleportToDelayedDest()
+{
+    if (TeleportTo(m_teleport_dest.mapid, m_teleport_dest.coord_x, m_teleport_dest.coord_y, m_teleport_dest.coord_z, m_teleport_dest.orientation, m_teleport_options, GetTeleportTrigger()))
+        return true;
+
+    // a player in the world stays where it is when the teleport it delayed is refused: the teleport is dropped with its transport
+    if (IsInWorld())
+    {
+        m_bHasDelayedTeleport = false;
+        m_teleportTransport = ObjectGuid();
+        SetSemaphoreTeleportNear(false);
+        SetSemaphoreTeleportFar(false);
+    }
+    return false;
+}
+
+AreaTrigger const* Player::GetTeleportTrigger() const
+{
+    // a reload of the area triggers may have removed it or changed its target
+    AreaTrigger const* at = sObjectMgr.GetAreaTrigger(m_teleportTriggerId);
+    return (at && at->target_mapId == m_teleport_dest.mapid) ? at : nullptr;
+}
+
 void Player::SetSemaphoreTeleportNear(bool semphsetting)
 {
     m_semaphoreTeleport_Near = semphsetting;
@@ -2288,7 +2313,10 @@ void Player::SetSemaphoreTeleportFar(bool semphsetting)
 {
     m_semaphoreTeleport_Far = semphsetting;
     if (!semphsetting)
+    {
+        m_teleportTriggerId = 0;
         GetSession()->DeleteMovementPackets();
+    }
 }
 
 void Player::ProcessDelayedOperations()
@@ -2333,6 +2361,8 @@ void Player::RemoveFromWorld()
         ///- Release charmed creatures, unsummon totems and remove pets/guardians
         sWorld.SetOnlinePlayer(GetTeam(), getRace(), getClass(), false);
         UnsummonAllTotems();
+        // the traps leave the map with the player, its other objects, such as portals, stay without it
+        RemoveAllTraps();
     }
 
     for (int i = PLAYER_SLOT_START; i < PLAYER_SLOT_END; ++i)
@@ -2355,6 +2385,37 @@ void Player::RemoveFromWorld()
     }
 
     Unit::RemoveFromWorld();
+}
+
+void Player::RemoveAllTraps()
+{
+    // out of the list first: Delete() removes an object from the world at once, which looks its owner up
+    std::vector<GameObject*> traps;
+    for (GameObjectList::iterator itr = m_gameObj.begin(); itr != m_gameObj.end();)
+    {
+        if ((*itr)->GetGoType() == GAMEOBJECT_TYPE_TRAP)
+        {
+            traps.push_back(*itr);
+            itr = m_gameObj.erase(itr);
+        }
+        else
+            ++itr;
+    }
+
+    for (ObjectGuid const& guid : m_linkedTraps)
+    {
+        // the guid of a trap already gone can name another unit's object
+        GameObject* trap = GetMap()->GetGameObject(guid);
+        if (trap && trap->GetOwnerGuid() == GetObjectGuid())
+            traps.push_back(trap);
+    }
+    m_linkedTraps.clear();
+
+    for (GameObject* trap : traps)
+    {
+        trap->SetRespawnTime(0);
+        trap->Delete();
+    }
 }
 
 void Player::RewardRage(uint32 damage, uint32 weaponSpeedHitFactor, bool attacker)
@@ -3053,7 +3114,7 @@ void Player::InitStatsForLevel(bool reapplyMods)
 
     // cleanup unit flags (will be re-applied if need at aura load).
     RemoveFlag(UNIT_FIELD_FLAGS,
-               UNIT_FLAG_UNK_0 | UNIT_FLAG_SPAWNING | UNIT_FLAG_CLIENT_CONTROL_LOST | UNIT_FLAG_NOT_ATTACKABLE_1 |
+               UNIT_FLAG_SERVER_CONTROLLED | UNIT_FLAG_SPAWNING | UNIT_FLAG_CLIENT_CONTROL_LOST | UNIT_FLAG_NOT_ATTACKABLE_1 |
                UNIT_FLAG_IMMUNE_TO_PLAYER | UNIT_FLAG_IMMUNE_TO_NPC    | UNIT_FLAG_LOOTING          |
                UNIT_FLAG_PET_IN_COMBAT  | UNIT_FLAG_SILENCED     | UNIT_FLAG_PACIFIED         |
                UNIT_FLAG_STUNNED        | UNIT_FLAG_IN_COMBAT    | UNIT_FLAG_DISARMED         |
@@ -3271,6 +3332,10 @@ void Player::UpdateNextMailTimeAndUnreads()
     unReadMails = 0;
     for (PlayerMails::iterator itr = m_mail.begin(); itr != m_mail.end(); ++itr)
     {
+        // deleted mails stay in the list until the next save
+        if ((*itr)->state == MAIL_STATE_DELETED)
+            continue;
+
         if ((*itr)->deliver_time > cTime)
         {
             if (!m_nextMailDelivereTime || m_nextMailDelivereTime > (*itr)->deliver_time)
@@ -3286,7 +3351,9 @@ void Player::AddNewMailDeliverTime(time_t deliver_time)
     if (deliver_time <= time(nullptr))                         // ready now
     {
         ++unReadMails;
-        SendNewMail();
+        // a client on a loading screen asks for the next mail time once it enters the world
+        if (IsInWorld())
+            SendNewMail();
     }
     else                                                    // not ready and no have ready mails
     {
@@ -3622,14 +3689,12 @@ bool Player::IsNeedCastPassiveLikeSpellAtLearn(SpellEntry const* spellInfo) cons
 {
     ShapeshiftForm form = GetShapeshiftForm();
 
-    if (spellInfo->HasAttribute(SPELL_ATTR_EX_CAST_WHEN_LEARNED))
-        return true;
-
     if (IsNeedCastSpellAtFormApply(spellInfo, form))        // SPELL_ATTR_PASSIVE | SPELL_ATTR_DO_NOT_DISPLAY spells
         return true;                                        // all stance req. cases, not have auarastate cases
 
+    // a passive spell, even one flagged to be cast when learned, needs the form and aura state checks below
     if (!spellInfo->HasAttribute(SPELL_ATTR_PASSIVE))
-        return false;
+        return spellInfo->HasAttribute(SPELL_ATTR_EX_CAST_WHEN_LEARNED);
 
     // note: form passives activated with shapeshift spells be implemented by HandleShapeshiftBoosts instead of spell_learn_spell
     // talent dependent passives activated at form apply have proper stance data
@@ -4598,7 +4663,8 @@ void Player::ResurrectPlayer(float restore_percent, bool applySickness)
     if ((GetSession()->GetRecruitingFriendId() != 0))
         SetFlag(UNIT_DYNAMIC_FLAGS, UNIT_DYNFLAG_REFER_A_FRIEND);
 
-    SendMoveRoot(false);
+    if (!IsImmobilizedState())
+        SendMoveRoot(false);
 
     m_deathTimer = 0;
 
@@ -16098,19 +16164,17 @@ void Player::_LoadMails(std::unique_ptr<QueryResult> queryResult)
 
 void Player::LoadPet()
 {
-    // fixme: the pet should still be loaded if the player is not in world
-    // just not added to the map
-    if (IsInWorld())
+    Pet* pet = new Pet;
+    // outside the world, as at a login that ends with a teleport, the pet is kept as temporarily unsummoned and summoned when
+    // the teleport ends: the spawn position, which reads the map, is only needed in the world
+    Position const spawnPos = IsInWorld() ? pet->GetPetSpawnPosition(this) : GetPosition();
+    if (!pet->LoadPetFromDB(this, spawnPos, 0, 0, true, 0, true))
     {
-        Pet* pet = new Pet;
-        if (!pet->LoadPetFromDB(this, pet->GetPetSpawnPosition(this), 0, 0, true, 0, true))
-        {
-            delete pet;
-            return;
-        }
-        if (IsMounted())
-            pet->SetModeFlags(PET_MODE_DISABLE_ACTIONS);
+        delete pet;
+        return;
     }
+    if (IsMounted())
+        pet->SetModeFlags(PET_MODE_DISABLE_ACTIONS);
 }
 
 void Player::_LoadQuestStatus(std::unique_ptr<QueryResult> queryResult)
@@ -17718,8 +17782,9 @@ void Player::RemovePet(PetSaveMode mode)
 {
     if (Pet* pet = GetPet())
         pet->Unsummon(mode, this);
-    else if (m_temporaryUnsummonedPetNumber && mode == PET_SAVE_REAGENTS)
+    else if (m_temporaryUnsummonedPetNumber && mode == PET_SAVE_REAGENTS && IsInWorld())
     {
+        // the pet is summoned on the map of the player only to be dismissed: outside the world, it stays temporarily unsummoned
         // TODO: Only edit pet in DB and reward reagent if necessary
         Pet* NewPet = new Pet;
         if (!NewPet->LoadPetFromDB(this, NewPet->GetPetSpawnPosition(this), 0, m_temporaryUnsummonedPetNumber, true, 0, false, true))
@@ -18206,6 +18271,13 @@ void Player::LeaveAllArenaTeams(ObjectGuid guid)
     while (queryResult->NextRow());
 }
 
+Difficulty Player::GetEffectiveDifficulty() const
+{
+    if (Group const* group = GetGroup())
+        return group->GetDifficulty();
+    return m_dungeonDifficulty;
+}
+
 void Player::SetRestBonus(float rest_bonus_new)
 {
     // Prevent resting on max level
@@ -18278,6 +18350,7 @@ void Player::HandleStealthedUnitsDetection()
                 if (target->GetTypeId() == TYPEID_UNIT)
                     BeforeVisibilityDestroy(static_cast<Creature*>(target));
                 ScheduleOutOfRange(target);
+                AfterVisibilityDestroy(target);
             }
         }
     }
@@ -19320,6 +19393,26 @@ void Player::LeaveBattleground(bool teleportToEntryPoint)
     }
 }
 
+void Player::RemoveBattleGroundQueueIdForInstance(uint32 instanceId)
+{
+    if (!instanceId)
+        return;
+
+    for (uint32 i = 0; i < PLAYER_MAX_BATTLEGROUND_QUEUES; ++i)
+    {
+        if (m_bgBattleGroundQueueID[i].invitedToInstance != instanceId)
+            continue;
+
+        m_bgBattleGroundQueueID[i].bgQueueTypeId = BATTLEGROUND_QUEUE_NONE;
+        m_bgBattleGroundQueueID[i].invitedToInstance = 0;
+
+        WorldPacket data;
+        sBattleGroundMgr.BuildBattleGroundStatusPacket(data, false, BATTLEGROUND_TYPE_NONE, 0, false, 0, i, STATUS_NONE, 0, 0, ARENA_TYPE_NONE, TEAM_NONE);
+        GetSession()->SendPacket(data);
+        return;
+    }
+}
+
 bool Player::CanJoinToBattleground() const
 {
     // check Deserter debuff
@@ -19444,6 +19537,20 @@ void Player::LoseAtClient(ObjectGuid const& guid, WorldObject* target, ClientObj
         SetClientState(guid, target, clientObject, ClientObjectState::OUT_OF_RANGE_PENDING);
 }
 
+// A unit possessed by this player before it exists at the client, such as a summoned one, is moved by the client from its
+// creation on: the mover changes as the creation is written, and the control is given right after it
+void Player::TakeControlAtCreation(Unit* unit, UpdateData& data)
+{
+    if (!unit->HasCharmer(GetObjectGuid()) || !unit->hasUnitState(UNIT_STAT_POSSESSED))
+        return;
+
+    if (GetMover() != unit)
+        SetMover(unit);
+
+    if (unit->IsClientControlled(this))
+        data.AddAfterCreatePacket(BuildClientControlUpdate(unit, true));
+}
+
 void Player::ScheduleCreate(WorldObject* target)
 {
     if (target != this)
@@ -19563,8 +19670,11 @@ void Player::WriteViewChanges(UpdateData& data)
             object->BuildCreateUpdateBlockForPlayer(data, this);
 
             if (object->IsUnit())
+            {
+                TakeControlAtCreation(static_cast<Unit*>(object), data);
                 for (WorldPacket const& auraPacket : BuildAurasForTarget(*this, *static_cast<Unit const*>(object)))
                     data.AddAfterCreatePacket(auraPacket);
+            }
         }
     }
 
@@ -19641,14 +19751,54 @@ void Player::BeforeVisibilityDestroy(Creature* creature)
 {
     if (creature->IsInCombat() && IsInCombat())
     {
-        if (!creature->GetMap()->IsDungeon() && !creature->IsCombatOnlyStealth() && creature->getThreatManager().HasThreat(this, true))
+        // out of dungeons a player who loses sight of a creature leaves its threat list, unless the creature is under
+        // stealth or invisibility, as it keeps fighting unseen
+        bool hiddenByItself = creature->HasStealthAura() || creature->HasInvisibilityAura();
+        if (!creature->GetMap()->IsDungeon() && !hiddenByItself && creature->getThreatManager().HasThreat(this, true))
             getHostileRefManager().deleteReference(creature);
-        if (Pet* pet = GetPet())
-            if (pet->GetVictim() == creature)
-                pet->AttackStop();
     }
     if (GetPetGuid() == creature->GetObjectGuid() && static_cast<Creature*>(creature)->IsPet())
         static_cast<Pet*>(creature)->Unsummon(PET_SAVE_REAGENTS);
+}
+
+void Player::AfterVisibilityDestroy(WorldObject* target)
+{
+    if (!target->IsUnit())
+        return;
+
+    Unit* unit = static_cast<Unit*>(target);
+
+    // the units an AI drives for this player stop attacking and casting at a unit this player cannot see; called once
+    // the client has lost the unit, as CanControllingPlayerSee reads the client for a unit in stealth
+    auto stopActingOn = [unit](Unit* controlled)
+    {
+        if (controlled->GetVictim() != unit && !controlled->IsNonMeleeSpellCasted(false))
+            return;
+
+        if (controlled->CanControllingPlayerSee(unit))
+            return;
+
+        if (controlled->GetVictim() == unit)
+            controlled->AttackStop(true);
+
+        for (uint32 i = CURRENT_FIRST_NON_MELEE_SPELL; i < CURRENT_MAX_SPELL; ++i)
+            if (Spell* spell = controlled->GetCurrentSpell(CurrentSpellTypes(i)))
+                if (spell->m_targets.getUnitTargetGuid() == unit->GetObjectGuid())
+                    controlled->InterruptSpell(CurrentSpellTypes(i), false);
+    };
+
+    // its pet, guardians and charmed units, and theirs
+    CallForAllControlledUnits([&stopActingOn](Unit* controlled)
+    {
+        stopActingOn(controlled);
+        controlled->CallForAllControlledUnits(stopActingOn, CONTROLLED_PET | CONTROLLED_GUARDIANS | CONTROLLED_CHARM);
+    }, CONTROLLED_PET | CONTROLLED_GUARDIANS | CONTROLLED_CHARM);
+
+    // the guardians of its totems, the totems themselves being left to their own AI
+    CallForAllControlledUnits([&stopActingOn](Unit* totem)
+    {
+        totem->CallForAllControlledUnits(stopActingOn, CONTROLLED_GUARDIANS);
+    }, CONTROLLED_TOTEMS);
 }
 
 void Player::UpdateVisibilityOf(WorldObject const* viewPoint, WorldObject* target)
@@ -19669,6 +19819,8 @@ void Player::UpdateVisibilityOf(WorldObject const* viewPoint, WorldObject* targe
                 BeforeVisibilityDestroy(static_cast<Creature*>(target));
 
             LoseAtClient(guid, target, FindClientObject(guid));
+
+            AfterVisibilityDestroy(target);
 
             DEBUG_FILTER_LOG(LOG_FILTER_VISIBILITY_CHANGES, "UpdateVisibilityOf: %s out of range for player %u. Distance = %f", guid.GetString().c_str(), GetGUIDLow(), GetDistance(target));
         }
@@ -19861,12 +20013,14 @@ void Player::SendTransferAbortedByLockStatus(MapEntry const* mapEntry, AreaTrigg
 
     DEBUG_LOG("SendTransferAbortedByLockStatus: Called for %s on map %u, LockAreaStatus %u, miscRequirement %u)", GetGuidStr().c_str(), mapEntry->MapID, lockStatus, miscRequirement);
 
-    if (!at->status_failed_text.empty())
+    // the text of the trigger gives its own level, not the level asked by the heroic difficulty
+    bool isHeroicLevel = lockStatus == AREA_LOCKSTATUS_TOO_LOW_LEVEL && miscRequirement != at->requiredLevel;
+    if (!at->status_failed_text.empty() && !isHeroicLevel)
     {
         switch (lockStatus)
         {
             case AREA_LOCKSTATUS_MISSING_ITEM:
-                if (GetDifficulty() == DUNGEON_DIFFICULTY_HEROIC) // these have custom error in Map.dbc
+                if (mapEntry->IsNonRaidDungeon() && GetEffectiveDifficulty() == DUNGEON_DIFFICULTY_HEROIC) // these have custom error in Map.dbc
                     break;
             case AREA_LOCKSTATUS_TOO_LOW_LEVEL:
             case AREA_LOCKSTATUS_QUEST_NOT_COMPLETED:
@@ -19908,11 +20062,11 @@ void Player::SendTransferAbortedByLockStatus(MapEntry const* mapEntry, AreaTrigg
         }
             // No break here!
         case AREA_LOCKSTATUS_MISSING_ITEM:
-            GetSession()->SendTransferAborted(mapEntry->MapID, TRANSFER_ABORT_DIFFICULTY, GetDifficulty());
+            GetSession()->SendTransferAborted(mapEntry->MapID, TRANSFER_ABORT_DIFFICULTY, GetEffectiveDifficulty());
             break;
         case AREA_LOCKSTATUS_MISSING_DIFFICULTY:
         {
-            GetSession()->SendTransferAborted(mapEntry->MapID, TRANSFER_ABORT_DIFFICULTY, GetDifficulty());
+            GetSession()->SendTransferAborted(mapEntry->MapID, TRANSFER_ABORT_DIFFICULTY, GetEffectiveDifficulty());
             break;
         }
         case AREA_LOCKSTATUS_INSUFFICIENT_EXPANSION:
@@ -20114,23 +20268,13 @@ void Player::SendExtraAuraDurationsOnLogin(bool visible)
             holder->SendAuraDurationToCaster(this);
     }
     else // visible slots (<= 56) are sent in a single packet
-    {
-        WorldPacket data(SMSG_INIT_EXTRA_AURA_INFO, (8 + (1 + 4 + 4 + 4) * holders.size()));
-        data << GetPackGUID();
-        for (SpellAuraHolder* holder : holders)
-        {
-            data << uint8(holder->GetAuraSlot());
-            data << uint32(holder->GetId());
-            data << int32(holder->GetAuraMaxDuration());
-            data << uint32(holder->GetAuraMaxDuration() == -1 ? 0 : holder->GetAuraDuration());
-        }
-        SendDirectMessage(data);
-    }
+        SendDirectMessage(BuildInitExtraAuraInfo(*this, holders));
 }
 
 std::vector<WorldPacket> Player::BuildAurasForTarget(Player const& caster, Unit const& target)
 {
     std::vector<WorldPacket> auras;
+    std::vector<SpellAuraHolder*> holders;
 
     SpellAuraHolderMap const& auraHolders = target.GetSpellAuraHolderMap();
     for (SpellAuraHolderMap::const_iterator itr = auraHolders.begin(); itr != auraHolders.end(); ++itr)
@@ -20140,11 +20284,31 @@ std::vector<WorldPacket> Player::BuildAurasForTarget(Player const& caster, Unit 
         if (holder->GetAuraSlot() >= MAX_AURAS || holder->IsPassive() || holder->GetCasterGuid() != caster.GetObjectGuid())
             continue;
 
-        WorldPacket data = holder->BuildAuraDurationToCaster();
-        auras.emplace_back(data);
+        holders.push_back(holder);
     }
 
+    if (holders.empty())
+        return auras;
+
+    // one list for the unit, in slot order: the client fires UNIT_AURA on it, not on single SMSG_SET_EXTRA_AURA_INFO
+    std::sort(holders.begin(), holders.end(), [](SpellAuraHolder* left, SpellAuraHolder* right) { return left->GetAuraSlot() < right->GetAuraSlot(); });
+    auras.emplace_back(BuildInitExtraAuraInfo(target, holders));
+
     return auras;
+}
+
+WorldPacket Player::BuildInitExtraAuraInfo(Unit const& target, std::vector<SpellAuraHolder*> const& holders)
+{
+    WorldPacket data(SMSG_INIT_EXTRA_AURA_INFO, (8 + (1 + 4 + 4 + 4) * holders.size()));
+    data << target.GetPackGUID();
+    for (SpellAuraHolder* holder : holders)
+    {
+        data << uint8(holder->GetAuraSlot());
+        data << uint32(holder->GetId());
+        data << int32(holder->GetAuraMaxDuration());
+        data << uint32(holder->GetAuraMaxDuration() == -1 ? 0 : holder->GetAuraDuration());
+    }
+    return data;
 }
 
 ItemSetEffect* Player::GetItemSetEffect(uint32 setId)
@@ -20808,14 +20972,17 @@ void Player::UpdateClientControl(Unit const* target, bool enabled, bool forced) 
         // Sending disabled control multiple times for the same unit is harmless (seen in data all the time)
         // Do a double-check if we should enable it only
         if (forced || !enabled || target->IsClientControlled(this))
-        {
-            const PackedGuid& packedGuid = target->GetPackGUID();
-            WorldPacket data(SMSG_CLIENT_CONTROL_UPDATE, packedGuid.size() + 1);
-            data << packedGuid;
-            data << uint8(enabled);
-            GetSession()->SendPacket(data);
-        }
+            GetSession()->SendPacket(BuildClientControlUpdate(target, enabled));
     }
+}
+
+WorldPacket Player::BuildClientControlUpdate(Unit const* target, bool enabled)
+{
+    const PackedGuid& packedGuid = target->GetPackGUID();
+    WorldPacket data(SMSG_CLIENT_CONTROL_UPDATE, packedGuid.size() + 1);
+    data << packedGuid;
+    data << uint8(enabled);
+    return data;
 }
 
 void Player::UpdateZoneDependentAuras()
@@ -21010,12 +21177,31 @@ void Player::RemoveFromBattleGroundRaid()
 {
     // remove existing reference
     m_group.unlink();
-    if (Group* group = GetOriginalGroup())
+
+    if (!GetOriginalGroup())
+        return;
+
+    // the other members walk the original group from their own map threads: the player rejoins it in the world thread
+    sWorld.GetMessager().AddMessage([playerGuid = GetObjectGuid()](World* /*world*/)
     {
-        m_group.link(group, this);
-        m_group.setSubGroup(GetOriginalSubGroup());
-    }
-    SetOriginalGroup(nullptr);
+        Player* player = sObjectMgr.GetPlayer(playerGuid, false); // can be between two maps
+        if (!player || player->GetGroup())
+            return;
+
+        Group* group = player->GetOriginalGroup();
+        if (!group)
+            return;
+
+        player->m_group.link(group, player);
+        player->m_group.setSubGroup(player->GetOriginalSubGroup());
+        player->SetOriginalGroup(nullptr);
+        player->UpdateGroupLeaderFlag();
+        // a player between two maps, the usual case, gets the list with the other members on arrival
+        if (player->IsInWorld())
+            group->SendUpdate();
+        else
+            player->SetGroupListPending(true);
+    });
 }
 
 void Player::SetOriginalGroup(Group* group, int8 subgroup)
@@ -21843,6 +22029,11 @@ void Player::ResummonPetTemporaryUnSummonedIfAny()
     if (IsPetNeedBeTemporaryUnsummoned(nullptr))
         return;
 
+    // a pet put away while its owner controls or charms another unit waits for the end of that control, as no pet can be
+    // summoned while a charm is held
+    if (!IsSelfMover() || HasCharm())
+        return;
+
     if (GetPetGuid())
         return;
 
@@ -22020,7 +22211,8 @@ AreaLockStatus Player::GetAreaTriggerLockStatus(AreaTrigger const* at, uint32& m
     if (!mapEntry)
         return AREA_LOCKSTATUS_UNKNOWN_ERROR;
 
-    bool isRegularTargetMap = !mapEntry->IsNonRaidDungeon() || GetDifficulty() == REGULAR_DIFFICULTY;
+    Difficulty difficulty = GetEffectiveDifficulty();
+    bool isRegularTargetMap = !mapEntry->IsNonRaidDungeon() || difficulty == REGULAR_DIFFICULTY;
 
     // Heroic allowed only on TBC instances
     if (!isRegularTargetMap && mapEntry->IsDungeon() && mapEntry->Expansion() != 1)
@@ -22106,7 +22298,7 @@ AreaLockStatus Player::GetAreaTriggerLockStatus(AreaTrigger const* at, uint32& m
     Map* map = sMapMgr.FindMap(at->target_mapId, state ? state->GetInstanceId() : 0);
 
     // check if this account try to abuse reseting instance
-    if (mapEntry->IsNonRaidDungeon() && ((map && map->GetDifficulty() == DUNGEON_DIFFICULTY_NORMAL) || (GetDifficulty() == DUNGEON_DIFFICULTY_NORMAL)))
+    if (mapEntry->IsNonRaidDungeon() && ((map && map->GetDifficulty() == DUNGEON_DIFFICULTY_NORMAL) || (difficulty == DUNGEON_DIFFICULTY_NORMAL)))
     {
         if (!CanEnterNewInstance(state ? state->GetInstanceId() : 0))
             return AREA_LOCKSTATUS_TOO_MANY_INSTANCE;

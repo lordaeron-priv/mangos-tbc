@@ -916,6 +916,7 @@ class Player : public Unit
 
         void AddToWorld() override;
         void RemoveFromWorld() override;
+        void RemoveAllTraps();
 
         bool TeleportTo(uint32 mapid, float x, float y, float z, float orientation, uint32 options = 0, AreaTrigger const* at = nullptr, GenericTransport* transport = nullptr);
 
@@ -925,6 +926,8 @@ class Player : public Unit
         }
 
         bool TeleportToBGEntryPoint();
+        // carries out the teleport delayed by an earlier call, with the area trigger given to that call
+        bool TeleportToDelayedDest();
 
         void SetSummonPoint(uint32 mapid, float x, float y, float z, ObjectGuid summoner)
         {
@@ -1632,6 +1635,8 @@ class Player : public Unit
 
         void SetDifficulty(Difficulty dungeon_difficulty) { m_dungeonDifficulty = dungeon_difficulty; }
         Difficulty GetDifficulty() const { return m_dungeonDifficulty; }
+        // the dungeon difficulty that applies to the player: the group's one when in a group, whatever the player's own setting
+        Difficulty GetEffectiveDifficulty() const;
 
         bool CanEnterNewInstance(uint32 instanceId);
         void AddNewInstanceId(uint32 instanceId);
@@ -1783,6 +1788,8 @@ class Player : public Unit
         void SetLaunched(bool apply) { m_launched = apply; }
 
         WorldLocation& GetTeleportDest() { return m_teleport_dest; }
+        // area trigger given to the far teleport in progress, while it leads to the teleport destination
+        AreaTrigger const* GetTeleportTrigger() const;
         bool IsBeingTeleported() const { return m_semaphoreTeleport_Near || m_semaphoreTeleport_Far; }
         bool IsBeingTeleportedNear() const { return m_semaphoreTeleport_Near; }
         bool IsBeingTeleportedFar() const { return m_semaphoreTeleport_Far; }
@@ -1907,7 +1914,9 @@ class Player : public Unit
         void SendAuraDurationsOnLogin(); // sends own durations
         void SendExtraAuraDurationsOnLogin(bool visible); // sends init and non visible slot auras
 
+        // the durations of the caster's visible auras on target in one SMSG_INIT_EXTRA_AURA_INFO, none without such an aura
         static std::vector<WorldPacket> BuildAurasForTarget(Player const& caster, Unit const& target);
+        static WorldPacket BuildInitExtraAuraInfo(Unit const& target, std::vector<SpellAuraHolder*> const& holders);
 
         PlayerMenu* GetPlayerMenu() const { return m_playerMenu.get(); }
 
@@ -1992,6 +2001,10 @@ class Player : public Unit
                 }
             }
         }
+
+        // frees the queue slot of the accepted invitation to a battleground that the player leaves without being in it,
+        // and clears that slot on the client
+        void RemoveBattleGroundQueueIdForInstance(uint32 instanceId);
 
         void SetInviteForBattleGroundQueueType(BattleGroundQueueTypeId bgQueueTypeId, uint32 instanceId)
         {
@@ -2145,6 +2158,7 @@ class Player : public Unit
         void GetObjectsNotMetByCameraVisit(GuidVector& guids) const;
 
         void BeforeVisibilityDestroy(Creature* creature);
+        void AfterVisibilityDestroy(WorldObject* target);
 
         void ResetMap() override;
 
@@ -2223,6 +2237,8 @@ class Player : public Unit
         GroupReference& GetOriginalGroupRef() { return m_originalGroup; }
         uint8 GetOriginalSubGroup() const { return m_originalGroup.getSubGroup(); }
         void SetOriginalGroup(Group* group, int8 subgroup = -1);
+        bool IsGroupListPending() const { return m_groupListPending; }
+        void SetGroupListPending(bool pending) { m_groupListPending = pending; }
 
         GridReference<Player>& GetGridRef() { return m_gridRef; }
         MapReference& GetMapRef() { return m_mapRef; }
@@ -2520,6 +2536,7 @@ class Player : public Unit
         GroupReference m_originalGroup;
         Group* m_groupInvite;
         uint32 m_groupUpdateMask;
+        bool m_groupListPending;                            // group rejoined between two maps, its list is sent on arrival
 
         // Player summoning
         time_t m_summon_expire;
@@ -2600,6 +2617,7 @@ class Player : public Unit
         uint32 m_teleport_options;
         ObjectGuid m_teleportTransport;
         Position m_teleportWorldDest;                       // world position of a delayed teleport onto a transport
+        uint32 m_teleportTriggerId;                         // area trigger given to the far teleport in progress, 0 if none
         bool m_semaphoreTeleport_Near;
         bool m_semaphoreTeleport_Far;
 
@@ -2648,6 +2666,8 @@ class Player : public Unit
         ClientObject* FindClientObject(ObjectGuid const& guid);
         void SeeAtClient(WorldObject* target, ClientObject* clientObject);
         void LoseAtClient(ObjectGuid const& guid, WorldObject* target, ClientObject* clientObject);
+        void TakeControlAtCreation(Unit* unit, UpdateData& data);
+        static WorldPacket BuildClientControlUpdate(Unit const* target, bool enabled);
 
         std::unordered_map<ObjectGuid, ClientObject> m_clientObjects;
         GuidVector m_pendingCreations;                      // may hold stale guids, checked against m_clientObjects

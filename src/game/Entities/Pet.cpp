@@ -736,15 +736,21 @@ void Pet::Update(const uint32 diff)
 
 void Pet::RegenerateAll(uint32 diff)
 {
-    // regenerate focus for hunter pets
-    m_regenTimer += diff;
-    if (m_regenTimer >= 4000)
+    // a pet that no player controls regenerates as any other creature
+    if (!IsPlayerControlled())
+        Creature::RegenerateAll(diff);
+    else
     {
-        if (!IsInCombat())
-            RegenerateHealth();
+        // regenerate focus for hunter pets
+        m_regenTimer += diff;
+        if (m_regenTimer >= 4000)
+        {
+            if (!IsInCombat())
+                RegenerateHealth();
 
-        RegeneratePower(4.f);
-        m_regenTimer -= 4000;
+            RegeneratePower(4.f);
+            m_regenTimer -= 4000;
+        }
     }
 
     if (getPetType() != HUNTER_PET)
@@ -865,13 +871,20 @@ void Pet::ModifyLoyalty(int32 addvalue)
     }
     // level up
     else if (m_loyaltyPoints > int32(GetMaxLoyaltyPoints(loyaltylevel)) && m_xpRequiredForNextLoyaltyLevel <= 0)
-    {
-        ++loyaltylevel;
-        SetLoyaltyLevel(LoyaltyLevel(loyaltylevel));
-        m_loyaltyPoints = GetStartLoyaltyPoints(loyaltylevel);
-        SetTP(m_TrainingPoints + GetLevel());
-        SetRequiredXpForNextLoyaltyLevel();
-    }
+        IncreaseLoyaltyLevel();
+}
+
+void Pet::IncreaseLoyaltyLevel()
+{
+    uint32 loyaltylevel = GetLoyaltyLevel();
+    if (loyaltylevel >= BEST_FRIEND)
+        return;
+
+    ++loyaltylevel;
+    SetLoyaltyLevel(LoyaltyLevel(loyaltylevel));
+    m_loyaltyPoints = GetStartLoyaltyPoints(loyaltylevel);
+    SetTP(m_TrainingPoints + GetLevel());
+    SetRequiredXpForNextLoyaltyLevel();
 }
 
 void Pet::TickLoyaltyChange()
@@ -1681,17 +1694,12 @@ void Pet::_SaveSpells()
             }
             continue;
             case PETSPELL_CHANGED:
+            case PETSPELL_NEW:
             {
                 SqlStatement stmt = CharacterDatabase.CreateStatement(delSpell, "DELETE FROM pet_spell WHERE guid = ? and spell = ?");
                 stmt.PExecute(m_charmInfo->GetPetNumber(), itr->first);
 
                 stmt = CharacterDatabase.CreateStatement(insSpell, "INSERT INTO pet_spell (guid,spell,active) VALUES (?, ?, ?)");
-                stmt.PExecute(m_charmInfo->GetPetNumber(), itr->first, uint32(itr->second.active));
-            }
-            break;
-            case PETSPELL_NEW:
-            {
-                SqlStatement stmt = CharacterDatabase.CreateStatement(insSpell, "INSERT INTO pet_spell (guid,spell,active) VALUES (?, ?, ?)");
                 stmt.PExecute(m_charmInfo->GetPetNumber(), itr->first, uint32(itr->second.active));
             }
             break;
@@ -2306,15 +2314,6 @@ void Pet::CastOwnerTalentAuras()
     } // End Ferocious Inspiration Talent
 }
 
-void Pet::CastPetAura(PetAura const* aura)
-{
-    uint32 auraId = aura->GetAura(GetEntry());
-    if (!auraId)
-        return;
-
-    CastSpell(nullptr, auraId, TRIGGERED_OLD_TRIGGERED);
-}
-
 void Pet::SynchronizeLevelWithOwner()
 {
     Unit* owner = GetOwner();
@@ -2353,6 +2352,13 @@ void Pet::SetModeFlags(PetModeFlags mode)
 
 void Pet::RegenerateHealth()
 {
+    // a pet that no player controls heals as any other creature
+    if (!IsPlayerControlled())
+    {
+        Creature::RegenerateHealth();
+        return;
+    }
+
     if (!IsRegeneratingHealth())
         return;
 

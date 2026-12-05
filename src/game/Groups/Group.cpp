@@ -413,12 +413,12 @@ uint32 Group::RemoveMember(ObjectGuid guid, uint8 method)
                 player->GetSession()->SendPacket(data);
             }
 
-            // we already removed player from group and in player->GetGroup() is his original group!
+            // a player leaving a battleground raid gets the update of their original group when rejoining it
             if (Group* group = player->GetGroup())
             {
                 group->SendUpdate();
             }
-            else
+            else if (!player->GetOriginalGroup())
             {
                 data.Initialize(SMSG_GROUP_LIST, 24);
                 data << uint64(0) << uint64(0) << uint64(0);
@@ -499,12 +499,12 @@ void Group::Disband(bool hideDestroy)
             player->GetSession()->SendPacket(data);
         }
 
-        // we already removed player from group and in player->GetGroup() is his original group, send update
+        // a player leaving a battleground raid gets the update of their original group when rejoining it
         if (Group* group = player->GetGroup())
         {
             group->SendUpdate();
         }
-        else
+        else if (!player->GetOriginalGroup())
         {
             data.Initialize(SMSG_GROUP_LIST, 24);
             data << uint64(0) << uint64(0) << uint64(0);
@@ -1511,7 +1511,7 @@ static void RewardGroupAtKill_helper(Player* pGroupGuy, Unit* pVictim, uint32 co
                 {
                     uint32 pet_xp = MaNGOS::XP::Gain(pet, creatureVictim);
                     itr_xp = (member_with_max_level == not_gray_member_with_max_level) ? pet_xp * rate : (pet_xp * rate * 0.5f) + 1.0f;
-                    pet->GivePetXP((uint32)(std::round(itr_xp * rate)));
+                    pet->GivePetXP((uint32)(std::round(itr_xp)));
                 }
             }
 

@@ -155,6 +155,7 @@ struct CreatureInfo
     uint32  KillCredit[MAX_KILL_CREDIT];
     uint32  MechanicImmuneMask;
     uint32  SchoolImmuneMask;
+    uint32  ImmunityFlags;
     int32   ResistanceHoly;
     int32   ResistanceFire;
     int32   ResistanceNature;
@@ -630,8 +631,11 @@ class Creature : public Unit
 
         // SelectLevel set creature bases stats for given level or for default levels stored in db
         void SelectLevel(uint32 forcedLevel = USE_DEFAULT_DATABASE_LEVEL);
+        // sets max health and health, then auras and stats do not change max health until the next SelectLevel
+        void SetFixedMaxHealth(uint32 maxHealth);
         void LoadEquipment(uint32 equip_entry, bool force = false);
 
+        CreatureData const* GetCreatureData() const;        // data of the `creature` table, nullptr if not listed there
         bool HasStaticDBSpawnData() const;                  // listed in `creature` table and have fixed in DB guid
 
         char const* GetSubName() const { return GetCreatureInfo()->SubName; }
@@ -724,6 +728,7 @@ class Creature : public Unit
         void UpdateSpell(int32 index, int32 newSpellId);
         void SetSpellList(uint32 spellSet);
         void UpdateImmunitiesSet(uint32 immunitySet);
+        void ClearImmunitiesSet();
 
         bool UpdateEntry(uint32 Entry, const CreatureData* data = nullptr, GameEventCreatureData const* eventData = nullptr, bool preserveHPAndPower = true);
         void ResetEntry(bool respawn = false);
@@ -973,9 +978,6 @@ class Creature : public Unit
         void SetDelayedPetSpells() { m_delayedPetSpells = true; }
         void TriggerDelayedPetSpells();
 
-        bool IsCombatOnlyStealth() const { return m_combatOnlyStealth; }
-        void SetCombatOnlyStealth(bool state) { m_combatOnlyStealth = state; }
-
         bool IsThreatUpdateSent() const override;
         bool IgnoreLosWhenCastingOnMe() const override;
         bool IsDealTripleDamageToPets() const override;
@@ -984,6 +986,7 @@ class Creature : public Unit
     protected:
         bool CreateFromProto(uint32 dbGuid, uint32 guidlow, CreatureInfo const* cinfo, const CreatureData* data = nullptr, GameEventCreatureData const* eventData = nullptr);
         bool InitEntry(uint32 Entry, const CreatureData* data = nullptr, GameEventCreatureData const* eventData = nullptr);
+        void StartSpawnRelayScript(CreatureData const* data);
 
         uint32 GetCreatureConditionalSpawnEntry(uint32 guidlow, Map* map) const;
 
@@ -1061,6 +1064,7 @@ class Creature : public Unit
         bool m_delayedPetSpells;
 
         float m_healthMultiplier;
+        bool m_fixedMaxHealth;
         float m_damageMultiplier;
         float m_baseAP;
         float m_baseRAP;
@@ -1071,8 +1075,6 @@ class Creature : public Unit
 
         CreatureInfo const* m_mountInfo;
         float m_modelRunSpeed;
-
-        bool m_combatOnlyStealth;
 };
 
 class ForcedDespawnDelayEvent : public BasicEvent

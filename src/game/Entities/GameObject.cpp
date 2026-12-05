@@ -125,8 +125,7 @@ void GameObject::AddToWorld()
             GetMap()->AddDbGuidObject(this);
     }
 
-    if (m_model)
-        GetMap()->InsertGameObjectModel(*m_model);
+    AddModelToMap();
 
     WorldObject::AddToWorld();
 
@@ -153,17 +152,9 @@ void GameObject::RemoveFromWorld()
         if (OutdoorPvP* outdoorPvP = sOutdoorPvPMgr.GetScript(GetZoneId()))
             outdoorPvP->HandleGameObjectRemove(this);
 
-        // Remove GO from owner
-        if (ObjectGuid owner_guid = GetOwnerGuid())
-        {
-            if (Unit* owner = ObjectAccessor::GetUnit(*this, owner_guid))
-                owner->RemoveGameObject(this, false);
-            else
-            {
-                sLog.outError("Delete %s with SpellId %u LinkedGO %u that lost references to owner %s GO list. Crash possible later.",
-                              GetGuidStr().c_str(), m_spellId, GetGOInfo()->GetLinkedGameObjectEntry(), owner_guid.GetString().c_str());
-            }
-        }
+        // Remove GO from owner, an owner that left the map has already dropped its objects
+        if (Unit* owner = GetOwner())
+            owner->RemoveGameObject(this, false);
 
         if (m_model && GetMap()->ContainsGameObjectModel(*m_model))
             GetMap()->RemoveGameObjectModel(*m_model);
@@ -285,6 +276,11 @@ bool GameObject::Create(uint32 dbGuid, uint32 guidlow, uint32 name_id, Map* map,
         default:
             break;
     }
+
+    // the state of a spawn overrides the default of its template, before scripts see the object
+    if (GameObjectData const* data = sObjectMgr.GetGOData(dbGuid))
+        if (data->goState != -1)
+            SetGoState(GOState(data->goState));
 
     if (goinfo->StringId)
         SetStringId(goinfo->StringId, true);
@@ -616,7 +612,6 @@ void GameObject::Update(const uint32 diff)
                     }
 
                     SetGoState(GO_STATE_READY);
-                    // research - 185861 needs to be able to despawn as well TODO: fixup
 
                     // any return here in case battleground traps
                     break;
@@ -874,8 +869,8 @@ void GameObject::SaveToDB(uint32 mapid, uint8 spawnMask) const
        << GetFloatValue(GAMEOBJECT_ROTATION + 1) << ", "
        << GetFloatValue(GAMEOBJECT_ROTATION + 2) << ", "
        << GetFloatValue(GAMEOBJECT_ROTATION + 3) << ", "
-       << m_respawnDelay << ", "
-       << m_respawnDelay << ")";
+       << data.spawntimesecsmin << ", "
+       << data.spawntimesecsmax << ")";
 
     WorldDatabase.BeginTransaction();
     WorldDatabase.PExecuteLog("DELETE FROM gameobject WHERE guid = '%u'", GetGUIDLow());
@@ -942,9 +937,6 @@ bool GameObject::LoadFromDB(uint32 dbGuid, Map* map, uint32 newGuid, uint32 forc
 
     if (!Create(dbGuid, newGuid, entry, map, x, y, z, ang, rotation0, rotation1, rotation2, rotation3, animprogress, GO_STATE_READY))
         return false;
-
-    if (data->goState != -1)
-        SetGoState(GOState(data->goState));
 
     if (group)
         SetGameObjectGroup(group);
@@ -1021,6 +1013,15 @@ Unit* GameObject::GetOwner() const
         return nullptr;
 
     return GetMap()->GetUnit(GetOwnerGuid());
+}
+
+// confirmed for hunter traps, Lightwell and campfires: a spell cast by a player's GO has the player as aura caster
+WorldObject* GameObject::GetAuraCaster()
+{
+    if (Player* player = GetMap()->GetPlayer(GetOwnerGuid()))
+        return player;
+
+    return this;
 }
 
 WorldObject* GameObject::GetSpawner() const
@@ -1284,6 +1285,10 @@ GameObject* GameObject::SummonLinkedTrapIfAny() const
 
     GetMap()->Add(linkedGO);
     linkedGO->AIM_Initialize();
+
+    // the trap is not in the owner's m_gameObj, the owner keeps its guid apart
+    if (Unit* owner = GetOwner())
+        owner->AddLinkedTrap(linkedGO);
 
     return linkedGO;
 }
@@ -1601,7 +1606,7 @@ void GameObject::Use(Unit* user, SpellEntry const* spellInfo)
             if (goInfo->trap.spellId)
             {
                 SpellEntry const* spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(goInfo->trap.spellId);
-                if (spellInfo->SpellFamilyName == SPELLFAMILY_HUNTER) // hunter traps confirmed
+                if (spellInfo && spellInfo->SpellFamilyName == SPELLFAMILY_HUNTER) // hunter traps confirmed
                     caster = nullptr;
 
                 if (CastSpell(caster, user, spellInfo, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, GetObjectGuid()) != SPELL_CAST_OK)
@@ -1916,11 +1921,14 @@ void GameObject::Use(Unit* user, SpellEntry const* spellInfo)
 
             if (info->spellcaster.partyOnly)
             {
-                Unit* caster = GetOwner();
-                if (!caster || caster->GetTypeId() != TYPEID_PLAYER)
+                // the owner may have left the map, through its own portal for instance: only its guid is needed
+                ObjectGuid const& ownerGuid = GetOwnerGuid();
+                if (!ownerGuid.IsPlayer() || user->GetTypeId() != TYPEID_PLAYER)
                     return;
 
-                if (user->GetTypeId() != TYPEID_PLAYER || !user->IsInGroup(caster))
+                Player* player = static_cast<Player*>(user);
+                Group* group = player->GetGroup();
+                if (player->GetObjectGuid() != ownerGuid && (!group || !group->IsMember(ownerGuid)))
                     return;
             }
 
@@ -2117,12 +2125,13 @@ void GameObject::UpdateCollisionState() const
 
 void GameObject::UpdateModel()
 {
-    if (m_model && IsInWorld() && GetMap()->ContainsGameObjectModel(*m_model))
+    if (m_model && GetMap()->ContainsGameObjectModel(*m_model))
         GetMap()->RemoveGameObjectModel(*m_model);
     delete m_model;
 
     m_model = GameObjectModel::construct(this);
-    if (m_model)
+    // out of the world, the model is added to the map when the object enters it
+    if (m_model && IsInWorld())
         GetMap()->InsertGameObjectModel(*m_model);
 }
 
@@ -2533,8 +2542,14 @@ void GameObject::TriggerSummoningRitual()
     else
         ClearAllUsesData();
 
+    // the spell that created the ritual triggers the spell completing it and can leave its costs to it
+    SpellEntry const* ritualSpellInfo = sSpellTemplate.LookupEntry<SpellEntry>(GetSpellId());
+    uint32 triggeredFlags = TRIGGERED_OLD_TRIGGERED | TRIGGERED_INSTANT_CAST;
+    if (ritualSpellInfo && ritualSpellInfo->HasAttribute(SPELL_ATTR_EX6_DO_NOT_CONSUME_RESOURCES))
+        triggeredFlags |= TRIGGERED_FORCE_COSTS;
+
     if (caster)
-        caster->CastSpell(sObjectMgr.GetPlayer(m_actionTarget), info->summoningRitual.spellId, TRIGGERED_OLD_TRIGGERED | TRIGGERED_INSTANT_CAST, nullptr, nullptr, GetObjectGuid());
+        caster->CastSpell(sObjectMgr.GetPlayer(m_actionTarget), info->summoningRitual.spellId, triggeredFlags, nullptr, nullptr, GetObjectGuid(), ritualSpellInfo);
 }
 
 void GameObject::TriggerDelayedAction()

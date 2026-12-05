@@ -479,7 +479,7 @@ enum UnitVisibility
 // Value masks for UNIT_FIELD_FLAGS
 enum UnitFlags
 {
-    UNIT_FLAG_UNK_0                 = 0x00000001,           // Movement checks disabled, likely paired with loss of client control packet. We use it to add custom cliffwalking to GM mode until actual usecases will be known.
+    UNIT_FLAG_SERVER_CONTROLLED     = 0x00000001,           // a player with this flag is not client controlled (client: CGUnit_C::IsClientControlled); retail sends it for some stunned players, never to their own client
     UNIT_FLAG_SPAWNING              = 0x00000002,           // Spawning in - other uses are wrong
     UNIT_FLAG_CLIENT_CONTROL_LOST   = 0x00000004,           // Generic unspecified loss of control initiated by server script, movement checks disabled, paired with loss of client control packet.
     UNIT_FLAG_PLAYER_CONTROLLED     = 0x00000008,           // players, pets, totems, guardians, companions, charms, any units associated with players
@@ -961,16 +961,19 @@ struct CharmInfo
         float GetStayPosZ() const { return m_stayPosZ; }
         float GetStayPosO() const { return m_stayPosO; }
 
-        uint32 GetSpellOpener() const { return m_opener; }
-        uint32 GetSpellOpenerMinRange() const { return m_openerMinRange; }
-        uint32 GetSpellOpenerMaxRange() const { return m_openerMaxRange; }
+        // The opener is the spell of an order the unit goes to attack its target for (out of range, out of sight, or not
+        // its victim yet for an order bound to its target), owned by the unit until it reaches the target: it is only
+        // checked, never cast, and holds no target between two checks
+        Spell* GetSpellOpener() const { return m_opener.get(); }
+        ObjectGuid GetSpellOpenerTarget() const { return m_openerTarget; }
 
-        void SetSpellOpener(uint32 spellId = 0, uint32 minRange = 0, uint32 maxRange = 0)
-        {
-            m_opener = spellId;
-            m_openerMinRange = minRange;
-            m_openerMaxRange = maxRange;
-        }
+        void SetSpellOpener(Spell* opener = nullptr, ObjectGuid target = ObjectGuid());
+        // Checks of a spell against a unit target without casting it: range first, all the others only within range
+        SpellCastResult CheckOrderedSpell(Spell* spell, Unit* target) const;
+
+        // Cast at once when the target is in range and in sight, else the unit goes to attack it and keeps the spell as its opener.
+        // An opener bound to its target is given up when the unit stops attacking that target.
+        void CastOrderedSpell(SpellEntry const* spellInfo, Unit* target, bool boundToTarget = false);
 
         UnitAI* GetAI() const { return m_ai; }
         CombatData* GetCombatData() const { return m_combatData; };
@@ -992,9 +995,8 @@ struct CharmInfo
         CommandStates       m_CommandState;
         uint32              m_petnumber;
         uint32              m_petLastAttackCommandTime;
-        uint32              m_opener;
-        uint32              m_openerMinRange;
-        uint32              m_openerMaxRange;
+        std::unique_ptr<Spell> m_opener;
+        ObjectGuid          m_openerTarget;
         uint32              m_unitFieldFlags;
         uint8               m_unitFieldBytes2_1;
         bool                m_retreating;
@@ -1018,6 +1020,7 @@ enum ControlledUnitMask
     CONTROLLED_GUARDIANS = 0x04,                            // including PROTECTOR_PET
     CONTROLLED_CHARM     = 0x08,
     CONTROLLED_TOTEMS    = 0x10,
+    CONTROLLED_PVP_SUMMONS = 0x20,                          // friendly wild summons that share the owner's PvP state
 };
 
 // for clearing special attacks
@@ -2135,6 +2138,8 @@ class Unit : public WorldObject
 
         // common function for visibility checks for player/creatures with detection code
         bool IsVisibleForOrDetect(Unit const* u, WorldObject const* viewPoint, bool detect, bool inVisibleList = false, bool is3dDistance = true, bool spell = false, bool ignorePhase = false) const;
+        // a unit driven by its AI for a player only acts against what that player sees
+        bool CanControllingPlayerSee(Unit const* target) const;
 
         // virtual functions for all world objects types
         bool isVisibleForInState(Player const* u, WorldObject const* viewPoint, bool inVisibleList) const override;
@@ -2226,6 +2231,7 @@ class Unit : public WorldObject
         GameObject* GetGameObject(uint32 spellId) const;
         void AddGameObject(GameObject* gameObj);
         void AddWildGameObject(GameObject* gameObj);
+        void AddLinkedTrap(GameObject* linkedTrap);
         void RemoveGameObject(GameObject* gameObj, bool del, bool removeAura = true);
         void RemoveGameObject(uint32 spellid, bool del);
         void RemoveAllGameObjects();
@@ -2284,11 +2290,7 @@ class Unit : public WorldObject
         SpellAuraProcResult HandleInvisibilityAuraProc(ProcExecutionData& data);
         SpellAuraProcResult HandlePeriodicAuraProc(ProcExecutionData& data);
         SpellAuraProcResult HandleSpellModProc(ProcExecutionData& data);
-        SpellAuraProcResult HandleNULLProc(ProcExecutionData& /*data*/)
-        {
-            // no proc handler for this aura type
-            return SPELL_AURA_PROC_OK;
-        }
+        SpellAuraProcResult HandleNULLProc(ProcExecutionData& data);
         SpellAuraProcResult HandleCantTrigger(ProcExecutionData& /*data*/)
         {
             // this aura type can't proc
@@ -2344,7 +2346,8 @@ class Unit : public WorldObject
 
         int32 CalculateAuraDuration(SpellEntry const* spellProto, uint32 effectMask, int32 duration, Unit const* caster);
 
-        float CalculateLevelPenalty(SpellEntry const* spellProto) const;
+        // effIdx: effect whose spell_template bonus coefficient is used, omitted for a coefficient set in code
+        float CalculateLevelPenalty(SpellEntry const* spellProto, SpellEffectIndex effIdx = SpellEffectIndex(MAX_EFFECT_INDEX)) const;
 
         void addFollower(FollowerReference* pRef) { m_FollowingRefManager.insertFirst(pRef); }
         void removeFollower(FollowerReference* /*pRef*/) { /* nothing to do yet */ }
@@ -2356,6 +2359,8 @@ class Unit : public WorldObject
         bool IsStopped() const { return !(hasUnitState(UNIT_STAT_MOVING)); }
         void StopMoving(bool forceSendStop = false);
         void InterruptMoving(bool forceSendStop = false);
+        // The client that moved the unit has stopped it on its side: its moves, turns and fall end, a server spline keeps its move
+        void ApplyClientStop();
 
         ///----------Various crowd control methods-----------------
         inline bool IsCrowdControlled() const { return HasFlag(UNIT_FIELD_FLAGS, (UNIT_FLAG_CONFUSED | UNIT_FLAG_FLEEING | UNIT_FLAG_STUNNED)); }
@@ -2416,6 +2421,8 @@ class Unit : public WorldObject
         PetAuraSet m_petAuras;
         void AddPetAura(PetAura const* petSpell);
         void RemovePetAura(PetAura const* petSpell);
+        void CastPetAura(PetAura const* aura);
+        Unit* GetPetAuraTarget() const;
 
         float GetTransOffsetX() const { return m_movementInfo.GetTransportPos().x; }
         float GetTransOffsetY() const { return m_movementInfo.GetTransportPos().y; }
@@ -2428,7 +2435,7 @@ class Unit : public WorldObject
 
         void ScheduleAINotify(uint32 delay, bool forced = false);
         bool IsAINotifyScheduled() const { return m_AINotifyEvent != nullptr;}
-        void FinalizeAINotifyEvent() { m_AINotifyEvent = nullptr; }
+        void FinalizeAINotifyEvent(BasicEvent const* event) { if (m_AINotifyEvent == event) m_AINotifyEvent = nullptr; }
         void AbortAINotifyEvent();
         void OnRelocated();
 
@@ -2515,7 +2522,7 @@ class Unit : public WorldObject
         uint8 GetComboPoints() const { return m_comboPoints; }
         ObjectGuid const& GetComboTargetGuid() const { return m_comboTargetGuid; }
 
-        void AddComboPoints(Unit* target, int8 count);
+        void AddComboPoints(Unit* target, int8 count, SpellEntry const* spellInfo = nullptr);
         void ClearComboPoints();
 
         void RegisterScalingAura(Aura* aura, bool apply);
@@ -2530,6 +2537,7 @@ class Unit : public WorldObject
         void OverrideMountDisplayId(uint32 newDisplayId);
 
         void UpdateSplinePosition(bool relocateOnly = false);
+        void EndSplineDoneByClient(uint32 splineId);
         void SendFlightSplineSyncIfNeeded();
 
         virtual bool CanCallForAssistance() const { return true; }
@@ -2540,6 +2548,11 @@ class Unit : public WorldObject
 
         FormationSlotDataSPtr GetFormationSlot() { return m_formationSlot; }
         void SetFormationSlot(FormationSlotDataSPtr fSlot) { m_formationSlot = fSlot; }
+
+        void AddSummonForOnDeathDespawn(ObjectGuid guid);
+        void DespawnSummonsOnDeath();
+
+        void AddPvPSummon(ObjectGuid guid);
 
         virtual bool IsNoWeaponSkillGain() const { return false; }
         virtual bool IsPreventingDeath() const { return false; }
@@ -2576,6 +2589,9 @@ class Unit : public WorldObject
 
         explicit Unit();
 
+        // Root movement flags of a unit that no client controls, set in place with no packet
+        void SetMoveRootFlags(bool state);
+
         void _UpdateSpells(uint32 time);
         void _UpdateAutoRepeatSpell();
         bool m_AutoRepeatFirstCast;
@@ -2605,6 +2621,7 @@ class Unit : public WorldObject
         GameObjectList m_gameObj;
         typedef std::map<uint32, ObjectGuid> WildGameObjectMap;
         WildGameObjectMap m_wildGameObjs;
+        GuidSet m_linkedTraps;                              // traps linked to this unit's objects, which carry it as owner
         bool m_isSorted;
         uint32 m_transform;
 
@@ -2653,6 +2670,7 @@ class Unit : public WorldObject
         void EndSpline();
         bool m_isCreatureLinkingTrigger;
         bool m_isSpawningLinked;
+        bool m_exitingCombat; // inside HandleExitCombat, which tells the controlled units itself after the evade
 
         CombatData* m_combatData;
         CombatManager m_combatManager;
@@ -2697,6 +2715,7 @@ class Unit : public WorldObject
     private:
         void CleanupDeletedAuras();
         void UpdateSplineMovement(uint32 t_diff);
+        void RelocateOnMap(Position const& pos);
 
         float GetCombatRatingReduction(CombatRating cr) const;
         uint32 GetCombatRatingDamageReduction(CombatRating cr, float rate, float cap, uint32 damage) const;
@@ -2704,6 +2723,7 @@ class Unit : public WorldObject
         Unit* _GetTotem(TotemSlot slot) const;              // for templated function without include need
         Pet* _GetPet(ObjectGuid guid) const;                // for templated function without include need
         Unit* _GetUnit(ObjectGuid guid) const;              // for templated function without include need
+        Unit* _GetPvPSummon(ObjectGuid guid) const;         // for templated function without include need
 
         // Wrapper called by DealDamage when a creature is killed
         static void JustKilledCreature(Unit* killer, Creature* victim, Player* responsiblePlayer);
@@ -2717,6 +2737,7 @@ class Unit : public WorldObject
         Position m_last_notified_position;
         BasicEvent* m_AINotifyEvent;
         ShortTimeTracker m_movesplineTimer;
+        bool m_needsMapRelocation = false;                  // position set in place, given to the map at the next update
         bool m_hasPeriodicAura;
 
         Diminishing m_Diminishing;
@@ -2731,6 +2752,10 @@ class Unit : public WorldObject
         GuidSet::iterator m_guardianPetsIterator;
 
         GuidSet m_charmedUnitsPrivate;                      // stores non-advertised active charmed unit guids (e.g. aoe charms)
+
+        GuidSet m_summonsForOnDeathDespawn;                 // SUMMON_PROP_FLAG_DESPAWN_ON_SUMMONER_DEATH
+
+        GuidSet m_pvpSummons;                               // CONTROLLED_PVP_SUMMONS
 
         ObjectGuid m_TotemSlot[MAX_TOTEM_SLOT];
 
@@ -2819,6 +2844,20 @@ void Unit::CallForAllControlledUnits(Func const& func, uint32 controlledMask)
             if (Unit* charmed = _GetUnit(*(itr++)))
                 func(charmed);
     }
+
+    if (controlledMask & CONTROLLED_PVP_SUMMONS)
+    {
+        for (GuidSet::iterator itr = m_pvpSummons.begin(); itr != m_pvpSummons.end();)
+        {
+            if (Unit* summon = _GetPvPSummon(*itr))
+            {
+                ++itr;
+                func(summon);
+            }
+            else
+                itr = m_pvpSummons.erase(itr);
+        }
+    }
 }
 
 
@@ -2860,6 +2899,14 @@ bool Unit::CheckAllControlledUnits(Func const& func, uint32 controlledMask) cons
         for (GuidSet::const_iterator itr = m_charmedUnitsPrivate.begin(); itr != m_charmedUnitsPrivate.end();)
             if (Unit const* charmed = _GetUnit(*(itr++)))
                 if (func(charmed))
+                    return true;
+    }
+
+    if (controlledMask & CONTROLLED_PVP_SUMMONS)
+    {
+        for (ObjectGuid guid : m_pvpSummons)
+            if (Unit const* summon = _GetPvPSummon(guid))
+                if (func(summon))
                     return true;
     }
 

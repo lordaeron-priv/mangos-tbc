@@ -792,13 +792,6 @@ void Spell::prepareDataForTriggerSystem()
 
     if ((m_castItemGuid && m_spellInfo->SpellFamilyFlags == nullptr) || m_doNotProc)
         m_canTrigger = false;                               // Do not trigger from item cast spell
-
-    // some negative spells have positive effects to another or same targets
-    // avoid triggering negative hit for only positive targets
-    m_negativeEffectMask = 0x0;
-    for (int i = 0; i < MAX_EFFECT_INDEX; ++i)
-        if (!IsPositiveEffect(m_spellInfo, SpellEffectIndex(i)))
-            m_negativeEffectMask |= (1 << i);
 }
 
 void Spell::PrepareMasksForProcSystem(uint8 effectMask, uint32& procAttacker, uint32& procVictim, WorldObject* caster, WorldObject* target)
@@ -1215,7 +1208,7 @@ void Spell::DoAllEffectOnTarget(TargetInfo* target)
     // for example caster bonus or animation,
     // except miss case where will assigned PROC_EX_* flags later
     if (((procAttacker | procVictim) & NEGATIVE_TRIGGER_MASK) &&
-            !(target->effectHitMask & m_negativeEffectMask) && missInfo == SPELL_MISS_NONE)
+            IsPositiveEffectMask(m_spellInfo, target->effectHitMask, caster, unitTarget) && missInfo == SPELL_MISS_NONE)
     {
         procAttacker = PROC_FLAG_NONE;
         procVictim   = PROC_FLAG_NONE;
@@ -2855,8 +2848,12 @@ void Spell::SetTargetMap(SpellEffectIndex effIndex, uint32 targetMode, bool targ
                     if (groupTarget == target || groupTarget == pTarget)
                         continue;
 
+                    // the units of a member on another map belong to another map thread
+                    if (!groupTarget || !m_caster->IsInMapIgnorePhase(groupTarget))
+                        continue;
+
                     // CanAssist check duel and controlled by enemy
-                    if (groupTarget && groupTarget->GetSubGroup() == subgroup && m_caster->CanAssistSpell(groupTarget, m_spellInfo))
+                    if (groupTarget->GetSubGroup() == subgroup && m_caster->CanAssistSpell(groupTarget, m_spellInfo))
                     {
                         if (pTarget->IsWithinDistInMap(groupTarget, radius))
                             tempUnitList.push_back(groupTarget);
@@ -2949,6 +2946,10 @@ void Spell::SetTargetMap(SpellEffectIndex effIndex, uint32 targetMode, bool targ
                 for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
                 {
                     Player* target = itr->getSource();
+
+                    // the units of a member on another map belong to another map thread
+                    if (target && !m_caster->IsInMapIgnorePhase(target))
+                        continue;
 
                     // CanAssist check duel and controlled by enemy
                     if (target)
@@ -4650,7 +4651,12 @@ void Spell::SendInterrupted(SpellCastResult result) const
     data << uint8(result);
     m_trueCaster->SendMessageToSet(data, true);
 
-    data.Initialize(SMSG_SPELL_FAILED_OTHER, (8 + 4));
+    SendSpellFailedOther(result);
+}
+
+void Spell::SendSpellFailedOther(SpellCastResult /*result*/) const
+{
+    WorldPacket data(SMSG_SPELL_FAILED_OTHER, (8 + 4));
     data << m_trueCaster->GetPackGUID();
     data << m_spellInfo->Id;
     m_trueCaster->SendMessageToSet(data, true);
@@ -5017,27 +5023,10 @@ void Spell::HandleThreatSpells()
     if (threatEntry->ap_bonus != 0.0f)
         threat += threatEntry->ap_bonus * affectiveCaster->GetTotalAttackPowerValue(GetWeaponAttackType(m_spellInfo));
 
-    bool positive = true;
     uint8 effectMask = 0;
     for (int i = 0; i < MAX_EFFECT_INDEX; ++i)
         if (m_spellInfo->Effect[i])
             effectMask |= (1 << i);
-
-    if (m_negativeEffectMask & effectMask)
-    {
-        // can only handle spells with clearly defined positive/negative effect, check at spell_threat loading probably not perfect
-        // so abort when only some effects are negative.
-        if ((m_negativeEffectMask & effectMask) != effectMask)
-        {
-            DEBUG_FILTER_LOG(LOG_FILTER_SPELL_CAST, "Spell %u, rank %u, is not clearly positive or negative, ignoring bonus threat", m_spellInfo->Id, sSpellMgr.GetSpellRank(m_spellInfo->Id));
-            return;
-        }
-        positive = false;
-    }
-
-    // since 2.0.1 threat from positive effects also is distributed among all targets, so the overall caused threat is at most the defined bonus
-    if (positive)
-        threat /= m_UniqueTargetInfo.size();
 
     for (TargetList::const_iterator ihit = m_UniqueTargetInfo.begin(); ihit != m_UniqueTargetInfo.end(); ++ihit)
     {
@@ -5051,10 +5040,25 @@ void Spell::HandleThreatSpells()
         if (!threatEntry->CanCauseThreatOnMask(ihit->effectHitMask))
             continue;
 
-        // positive spells distribute threat among all units that are in combat with target, like healing
-        if (positive)
+        // an effect aimed at a neutral target is negative only on a target the caster can attack
+        uint8 negativeEffectMask = 0;
+        for (int i = 0; i < MAX_EFFECT_INDEX; ++i)
+            if ((effectMask & (1 << i)) && !IsPositiveEffect(m_spellInfo, SpellEffectIndex(i), affectiveCaster, target))
+                negativeEffectMask |= (1 << i);
+
+        // can only handle spells with clearly defined positive/negative effect, check at spell_threat loading probably not perfect
+        // so skip the target when only some effects are negative.
+        if (negativeEffectMask && negativeEffectMask != effectMask)
         {
-            target->getHostileRefManager().threatAssist(affectiveCaster, threat * m_helpfulThreatCoeff, m_spellInfo, false, true);
+            DEBUG_FILTER_LOG(LOG_FILTER_SPELL_CAST, "Spell %u, rank %u, is not clearly positive or negative, ignoring bonus threat", m_spellInfo->Id, sSpellMgr.GetSpellRank(m_spellInfo->Id));
+            continue;
+        }
+
+        // positive spells distribute threat among all units that are in combat with target, like healing
+        if (!negativeEffectMask)
+        {
+            // since 2.0.1 threat from positive effects also is distributed among all targets, so the overall caused threat is at most the defined bonus
+            target->getHostileRefManager().threatAssist(affectiveCaster, threat / m_UniqueTargetInfo.size() * m_helpfulThreatCoeff, m_spellInfo, false, true);
         }
         // for negative spells threat gets distributed among affected targets
         else
@@ -5066,7 +5070,7 @@ void Spell::HandleThreatSpells()
         }
     }
 
-    DEBUG_FILTER_LOG(LOG_FILTER_SPELL_CAST, "Spell %u added an additional %f threat for %s " SIZEFMTD " target(s)", m_spellInfo->Id, threat, positive ? "assisting" : "harming", m_UniqueTargetInfo.size());
+    DEBUG_FILTER_LOG(LOG_FILTER_SPELL_CAST, "Spell %u added an additional %f threat for " SIZEFMTD " target(s)", m_spellInfo->Id, threat, m_UniqueTargetInfo.size());
 }
 
 void Spell::ExecuteEffects(Unit* unitTarget, Item* itemTarget, GameObject* GOTarget, uint32 effectMask)
@@ -5406,8 +5410,9 @@ SpellCastResult Spell::CheckCast(bool strict)
                             if ((!targetCreature->GetLootRecipientGuid().IsEmpty()) && !targetCreature->IsTappedBy(static_cast<Player*>(m_trueCaster)))
                                 return SPELL_FAILED_CANT_CAST_ON_TAPPED;
 
-                    // Do not allow spells to complete which are targeting players that are invisible to the caster since the time of cast start
-                    if (!m_trueCaster->IsGameObject() && target->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PLAYER_CONTROLLED) && !IsPositiveEffectMask(m_spellInfo, affectedMask, m_trueCaster, target) && !target->IsVisibleForOrDetect(m_caster, m_trueCaster, false, false, true, false, m_spellInfo->HasAttribute(SPELL_ATTR_EX6_IGNORE_PHASE_SHIFT)))
+                    // Do not allow spells to complete which are targeting units that are invisible to the caster since the time of cast start:
+                    // any unit for a cast sent by the client, a player-controlled unit for any cast
+                    if (!m_trueCaster->IsGameObject() && (m_clientCast || target->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PLAYER_CONTROLLED)) && !IsPositiveEffectMask(m_spellInfo, affectedMask, m_trueCaster, target) && !target->IsVisibleForOrDetect(m_caster, m_trueCaster, false, false, false, false, m_spellInfo->HasAttribute(SPELL_ATTR_EX6_IGNORE_PHASE_SHIFT)))
                         return SPELL_FAILED_BAD_TARGETS;
                 }
 
@@ -5517,6 +5522,18 @@ SpellCastResult Spell::CheckCast(bool strict)
                 }
             }
 
+            // A spell made only of dispels fails when they would remove no aura from the units they hit (the rule of
+            // EffectDispel: a friend's magic buffs and an enemy's magic debuffs do not count). Not checked: area dispels,
+            // whose unit target, if any, is not the set of units they hit, and gameobject casts, which have no unit caster
+            if (m_caster && IsDispelOnlySpell(m_spellInfo) && !IsAreaOfEffectSpell(m_spellInfo) && !HasAuraToDispel(target))
+            {
+                // Don't report triggered spells
+                if (m_triggeredByAuraSpell || m_IsTriggeredSpell)
+                    return SPELL_FAILED_DONT_REPORT;
+                else
+                    return SPELL_FAILED_NOTHING_TO_DISPEL;
+            }
+
             if (m_spellInfo->MaxTargetLevel && target->GetLevel() > m_spellInfo->MaxTargetLevel)
                 return SPELL_FAILED_HIGHLEVEL;
 
@@ -5575,7 +5592,10 @@ SpellCastResult Spell::CheckCast(bool strict)
                         return SPELL_FAILED_BAD_TARGETS;
                     switch (data.filter)
                     {
-                        case TARGET_HARMFUL: if (!originalCaster->CanAttackSpell(target, m_spellInfo)) return SPELL_FAILED_BAD_TARGETS; break;
+                        case TARGET_HARMFUL:
+                            if (!originalCaster->CanAttackSpell(target, m_spellInfo))
+                                return target->IsAlive() || m_spellInfo->HasAttribute(SPELL_ATTR_EX2_ALLOW_DEAD_TARGET) ? SPELL_FAILED_BAD_TARGETS : SPELL_FAILED_TARGETS_DEAD;
+                            break;
                         case TARGET_HELPFUL: if (!originalCaster->CanAssistSpell(target, m_spellInfo)) return SPELL_FAILED_BAD_TARGETS; break;
                         case TARGET_PARTY:
                         case TARGET_GROUP: if (!m_trueCaster->CanAssistSpell(target, m_spellInfo) || !m_caster->IsInGroup(target, targetType == TARGET_UNIT_PARTY)) return SPELL_FAILED_BAD_TARGETS; break;
@@ -6566,6 +6586,23 @@ SpellCastResult Spell::CheckCast(bool strict)
     return OnCheckCast(strict);
 }
 
+bool Spell::HasAuraToDispel(Unit const* target) const
+{
+    for (uint32 i = 0; i < MAX_EFFECT_INDEX; ++i)
+    {
+        if (m_spellInfo->Effect[i] != SPELL_EFFECT_DISPEL)
+            continue;
+
+        // an effect on the caster hits the caster, whatever the unit target of the cast
+        Unit const* effectTarget = m_spellInfo->EffectImplicitTargetA[i] == TARGET_UNIT_CASTER ? m_caster : target;
+        uint32 dispelMask = GetDispellMask(DispelType(m_spellInfo->EffectMiscValue[i]));
+        for (auto const& holderPair : effectTarget->GetSpellAuraHolderMap())
+            if (holderPair.second->IsDispellableByMask(dispelMask, m_caster, m_spellInfo))
+                return true;
+    }
+    return false;
+}
+
 SpellCastResult Spell::CheckCasterAuras(uint32& param1) const
 {
     if (m_ignoreCasterAuraState)
@@ -6996,8 +7033,7 @@ bool Spell::IgnoreItemRequirements() const
     }
 #endif
 
-    // Workaround for double shard problem
-    if (m_IsTriggeredSpell || this->m_spellInfo->Id == 46546)
+    if (m_IsTriggeredSpell)
     {
         /// Not own traded item (in trader trade slot) req. reagents including triggered spell case
         if (Item* targetItem = m_targets.getItemTarget())
@@ -7006,7 +7042,8 @@ bool Spell::IgnoreItemRequirements() const
 
         /// Some triggered spells have same reagents that have master spell
         /// expected in test: master spell have reagents in first slot then triggered don't must use own
-        return !(m_triggeredBySpellInfo && !m_triggeredBySpellInfo->Reagent[0]);
+        /// a master spell that does not consume its resources leaves them to the triggered spell
+        return !(m_triggeredBySpellInfo && (!m_triggeredBySpellInfo->Reagent[0] || m_triggeredBySpellInfo->HasAttribute(SPELL_ATTR_EX6_DO_NOT_CONSUME_RESOURCES)));
     }
 
     return false;
@@ -7855,6 +7892,32 @@ bool SpellEvent::IsDeletable() const
     return m_Spell->IsDeletable();
 }
 
+bool Spell::IsOpenLockEffectTarget(GameObject const* go) const
+{
+    for (auto const& ihit : m_UniqueGOTargetInfo)
+    {
+        if (ihit.targetGUID != go->GetObjectGuid())
+            continue;
+
+        for (uint32 i = 0; i < MAX_EFFECT_INDEX; ++i)
+        {
+            if (!(ihit.effectMask & (1 << i)))
+                continue;
+
+            switch (m_spellInfo->Effect[i])
+            {
+                case SPELL_EFFECT_OPEN_LOCK:
+                case SPELL_EFFECT_OPEN_LOCK_ITEM:
+                    return true;
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 SpellCastResult Spell::CanOpenLock(SpellEffectIndex effIndex, uint32 lockId, SkillType& skillId, int32& reqSkillValue, int32& skillValue)
 {
     if (!lockId)                                            // possible case for GO and maybe for items.
@@ -7948,8 +8011,12 @@ void Spell::FillRaidOrPartyTargets(UnitList& targetUnitMap, Unit* member, float 
         {
             Player* Target = itr->getSource();
 
+            // the units of a member on another map belong to another map thread
+            if (!Target || !m_caster->IsInMapIgnorePhase(Target))
+                continue;
+
             // CanAssist check duel and controlled by enemy
-            if (Target && (raid || subgroup == Target->GetSubGroup())
+            if ((raid || subgroup == Target->GetSubGroup())
                     && m_caster->CanAssistSpell(Target, m_spellInfo))
             {
                 if (((Target == m_caster) && withcaster) ||
@@ -8560,7 +8627,8 @@ bool Spell::IsEffectWithImplementedMultiplier(uint32 effectId) const
 void Spell::StopCast(SpellCastResult castResult)
 {
     SendCastResult(castResult);
-    SendInterrupted(castResult);
+    // the others see a cast that fails at its end through SMSG_SPELL_FAILED_OTHER only
+    SendSpellFailedOther(castResult);
     finish(false);
     m_trueCaster->DecreaseCastCounter();
     SetExecutedCurrently(false);

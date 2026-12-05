@@ -1,9 +1,8 @@
 name: Windows Release Build
 
 on:
-  schedule:
-    # every day at 6am
-    - cron: "0 6 * * *"
+  # started from outside the repository: scheduled runs start hours late
+  workflow_dispatch:
 
 env:
   # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
@@ -11,7 +10,7 @@ env:
   REPO_DIR: ${{github.workspace}}
   BUILD_DIR: ${{github.workspace}}/bin/builddir
   BOOST_TOOLSET: "msvc"
-  BOOST_VERSION: "1.87.0"
+  BOOST_VERSION: "1.90.0"
   BOOST_PLATFORM_VERSION: "2022"
 
 jobs:

@@ -88,7 +88,6 @@ void instance_scholomance::OnObjectCreate(GameObject* pGo)
             if (m_auiEncounter[TYPE_RATTLEGORE] == DONE)
                 pGo->SetGoState(GO_STATE_ACTIVE);
         case GO_GATE_KIRTONOS:
-        case GO_GATE_RAS:
         case GO_GATE_GANDLING:
             m_goEntryGuidStore[pGo->GetEntry()] = pGo->GetObjectGuid();
             break;
@@ -174,33 +173,16 @@ void instance_scholomance::SetData(uint32 uiType, uint32 uiData)
                     DoRespawnEntranceRoom(pPlayer);
             }
             break;
+        // Ras Frostwhisper's door and the room gates stay open during these fights;
+        // only Gandling's shadow portal events close the room gates
         case TYPE_RAS_FROSTWHISPER:
-            m_auiEncounter[uiType] = uiData;
-            DoUseDoorOrButton(GO_GATE_RAS);
-            break;
-        case TYPE_MALICIA:                                  // TODO this code can be simplified, when it is known which event-ids correspond to which room
-            m_auiEncounter[uiType] = uiData;
-            DoUseDoorOrButton(m_mGandlingData[EVENT_ID_MALICIA].m_doorGuid);
-            break;
+        case TYPE_MALICIA:
         case TYPE_THEOLEN:
-            m_auiEncounter[uiType] = uiData;
-            DoUseDoorOrButton(m_mGandlingData[EVENT_ID_THEOLEN].m_doorGuid);
-            break;
         case TYPE_POLKELT:
-            m_auiEncounter[uiType] = uiData;
-            DoUseDoorOrButton(m_mGandlingData[EVENT_ID_POLKELT].m_doorGuid);
-            break;
         case TYPE_RAVENIAN:
-            m_auiEncounter[uiType] = uiData;
-            DoUseDoorOrButton(m_mGandlingData[EVENT_ID_RAVENIAN].m_doorGuid);
-            break;
         case TYPE_ALEXEI_BAROV:
-            m_auiEncounter[uiType] = uiData;
-            DoUseDoorOrButton(m_mGandlingData[EVENT_ID_BAROV].m_doorGuid);
-            break;
         case TYPE_ILLUCIA_BAROV:
             m_auiEncounter[uiType] = uiData;
-            DoUseDoorOrButton(m_mGandlingData[EVENT_ID_ILLUCIA].m_doorGuid);
             break;
         case TYPE_GANDLING:
             m_auiEncounter[uiType] = uiData;
