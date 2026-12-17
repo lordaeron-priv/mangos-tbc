@@ -740,7 +740,7 @@ void Spell::EffectDummy(SpellEffectIndex eff_idx)
                         else if (roll < 90)                     // Summon Felhund minion (5% chance)
                             m_caster->CastSpell(m_caster, 14642, TRIGGERED_OLD_TRIGGERED, GetCastItem());
                         else if (roll < 97)                     // Polymorph (7% to target, 10% chance total)
-                            m_caster->CastSpell(unitTarget, 14621, TRIGGERED_OLD_TRIGGERED, GetCastItem());
+                            m_caster->CastSpell(unitTarget, 15534, TRIGGERED_OLD_TRIGGERED, GetCastItem());
                         else                                    // Polymorph (3% to self, backfire, 10% chance total)
                             m_caster->CastSpell(m_caster, 14621, TRIGGERED_OLD_TRIGGERED, GetCastItem());
                     }
@@ -3802,7 +3802,7 @@ void Spell::EffectOpenLock(SpellEffectIndex eff_idx)
         if (Unit* owner = gameObjTarget->GetOwner())
             player->SetOutOfCombatWithVictim(owner);
 
-        if (!gameObjTarget->GetGOInfo()->KeepsLockWhenOpened())
+        if (!gameObjTarget->KeepsLockWhenOpened())
             gameObjTarget->RemoveFlag(GAMEOBJECT_FLAGS, GO_FLAG_LOCKED);
 
         SendLoot(gameObjTarget->GetObjectGuid(), LOOT_SKINNING, LockType(m_spellInfo->EffectMiscValue[eff_idx]));
@@ -6561,14 +6561,6 @@ void Spell::EffectScriptEffect(SpellEffectIndex eff_idx)
                         m_caster->CastSpell(m_caster, 41159, TRIGGERED_OLD_TRIGGERED);
                     break;
                 }
-                case 40081:                                 // Free Friend
-                {
-                    if (!unitTarget)
-                        return;
-
-                    unitTarget->RemoveAurasAtMechanicImmunity(IMMUNE_TO_INCAPACITATE_MASK, m_spellInfo->Id);
-                    return;
-                }
             }
             break;
         }
@@ -6916,7 +6908,8 @@ void Spell::EffectActivateObject(SpellEffectIndex effIdx)
                         case 24790: npcEntry = 15305;                 break;
                     }
 
-                    gameObjTarget->SummonCreature(npcEntry, gameObjTarget->GetPositionX(), gameObjTarget->GetPositionY(), gameObjTarget->GetPositionZ(), gameObjTarget->GetAngle(m_caster), TEMPSPAWN_TIMED_OOC_OR_DEAD_DESPAWN, MINUTE * IN_MILLISECONDS);
+                    // The player using the stone is the summoner: the creature's scripts address them
+                    m_caster->SummonCreature(npcEntry, gameObjTarget->GetPositionX(), gameObjTarget->GetPositionY(), gameObjTarget->GetPositionZ(), gameObjTarget->GetAngle(m_caster), TEMPSPAWN_TIMED_OOC_OR_DEAD_DESPAWN, MINUTE * IN_MILLISECONDS);
                     gameObjTarget->SetLootState(GO_JUST_DEACTIVATED);
                     break;
                 }

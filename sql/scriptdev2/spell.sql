@@ -592,6 +592,7 @@ INSERT INTO spell_scripts(Id, ScriptName) VALUES
 (41545,'spell_soul_scream'),
 (40887,'spell_assist_bt'),
 (40892,'spell_fixate_bt'),
+(40081,'spell_free_friend'),
 (30745,'spell_target_fissures'),
 (30741,'spell_death_coil'),
 (34852,'spell_call_of_the_falcon'),
@@ -798,6 +799,7 @@ INSERT INTO spell_scripts(Id, ScriptName) VALUES
 (29354,'spell_gameobject_call_for_help_on_usage'), -- Mining (Master)
 (30434,'spell_gameobject_call_for_help_on_usage'), -- Elemental Seaforium Charge
 (34799,'spell_arcane_devastation'),
+(34697,'spell_allergic_reaction_aura'),
 (34700,'spell_allergic_reaction'),
 (34145,'spell_ritual_of_souls_dummy'),
 (34219,'spell_recharging_battery'),

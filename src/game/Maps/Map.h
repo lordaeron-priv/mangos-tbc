@@ -137,6 +137,10 @@ class Map : public GridRefManager<NGridType>
     protected:
         Map(uint32 id, time_t, uint32 InstanceId, uint8 SpawnMode);
 
+        // steps of Initialize: what decides the state of an object is set up before any object loads
+        void InitializeState(std::mutex* mmapMutex, bool loadInstanceData);
+        void LoadInitialObjects();
+
     public:
         virtual ~Map();
 
@@ -205,6 +209,7 @@ class Map : public GridRefManager<NGridType>
         void LoadGrid(float x, float y);
         bool UnloadGrid(const uint32& x, const uint32& y, bool pForce);
         virtual void UnloadAll(bool pForce);
+        virtual bool CanUnloadGrids() const;
 
         void ResetGridExpiry(NGridType& grid, float factor = 1) const
         {
@@ -631,6 +636,8 @@ class DungeonMap : public Map
         bool Reset(InstanceResetMethod method);
         void PermBindAllPlayers(Player* player = nullptr);
         void UnloadAll(bool pForce) override;
+        // grids stay loaded while the instance exists: its scripts and door states rely on objects created once
+        bool CanUnloadGrids() const override { return false; }
         void SendResetWarnings(uint32 timeLeft) const;
         void SetResetSchedule(bool on);
 

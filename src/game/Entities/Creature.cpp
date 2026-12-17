@@ -1777,6 +1777,9 @@ bool Creature::LoadFromDB(uint32 dbGuid, Map* map, uint32 newGuid, uint32 forced
 
     if (dynguid || newGuid == 0)
         newGuid = map->GenerateLocalLowGuid(cinfo->GetHighGuid(), cinfo->Entry);
+    // a dead copy left in another grid while the spawn grid was unloaded holds the database guid and respawns there
+    else if (map->GetCreature(dbGuid))
+        return false;
 
     CreatureCreatePos pos(map, data->posX, data->posY, data->posZ, data->orientation);
 
@@ -1993,8 +1996,8 @@ void Creature::SetDeathState(DeathState s)
             m_corpseExpirationTime = GetMap()->GetCurrentClockTime() + std::chrono::seconds(m_corpseDelay); // the max/default time for corpse decay (before creature is looted/AllLootRemovedFromCorpse() is called)
         m_respawnTime = time(nullptr) + m_respawnDelay; // respawn delay (spawntimesecs)
 
-        // always save boss respawn time at death to prevent crash cheating
-        if (sWorld.getConfig(CONFIG_BOOL_SAVE_RESPAWN_TIME_IMMEDIATELY) || IsWorldBoss())
+        // always save boss respawn time at death to prevent crash cheating, and the time of the new spawning system, which keeps none below
+        if (sWorld.getConfig(CONFIG_BOOL_SAVE_RESPAWN_TIME_IMMEDIATELY) || IsWorldBoss() || IsUsingNewSpawningSystem())
             SaveRespawnTime();
 
         if (IsUsingNewSpawningSystem())
@@ -2046,6 +2049,7 @@ void Creature::SetDeathState(DeathState s)
         ResetEntry(true);
 
         m_killer = ObjectGuid();
+        SetCombatStartPosition(Position());
 
         ResetSpellHitCounter();
 
@@ -2413,6 +2417,9 @@ bool Creature::CanInitiateAttack() const
 void Creature::SaveRespawnTime()
 {
     if (IsPet() || !HasStaticDBSpawnData())
+        return;
+
+    if (m_respawnTime == std::numeric_limits<time_t>::max()) // new spawning system after death: the time was saved at death
         return;
 
     if (m_respawnTime > time(nullptr) || IsUsingNewSpawningSystem()) // dead (no corpse)

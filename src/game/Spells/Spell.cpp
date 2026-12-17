@@ -993,7 +993,8 @@ void Spell::AddUnitTarget(Unit* target, uint8 effectMask, CheckException excepti
         // TBC+: Reflect simply negates the spell
         if (!m_originalCasterGUID.IsUnit())
         {
-            Unit::ProcDamageAndSpell(ProcSystemArguments(nullptr, target, PROC_FLAG_NONE, PROC_FLAG_TAKE_HARMFUL_SPELL, PROC_EX_REFLECT, 1, 0, BASE_ATTACK, m_spellInfo));
+            if (!m_spellInfo->HasAttribute(SPELL_ATTR_EX3_SUPPRESS_TARGET_PROCS))
+                Unit::ProcDamageAndSpell(ProcSystemArguments(nullptr, target, PROC_FLAG_NONE, PROC_FLAG_TAKE_HARMFUL_SPELL, PROC_EX_REFLECT, 1, 0, BASE_ATTACK, m_spellInfo));
             targetInfo.reflectResult = SPELL_MISS_REFLECT;
         }
         else
@@ -3243,6 +3244,23 @@ SpellCastResult Spell::CheckScriptTargeting(SpellEffectIndex effIndex, uint32 ch
 
 void Spell::CheckSpellScriptTargets(SQLMultiStorage::SQLMSIteratorBounds<SpellTargetEntry>& bounds, UnitList& tempTargetUnitMap, UnitList& targetUnitMap, SpellEffectIndex effIndex)
 {
+    // rows only filter the effects they are meant for: an effect that every row leaves out keeps all its targets, as in a spell without rows
+    bool hasRowForEffect = false;
+    for (SQLMultiStorage::SQLMultiSIterator<SpellTargetEntry> i_spellST = bounds.first; i_spellST != bounds.second; ++i_spellST)
+    {
+        if (!i_spellST->CanNotHitWithSpellEffect(effIndex))
+        {
+            hasRowForEffect = true;
+            break;
+        }
+    }
+
+    if (!hasRowForEffect)
+    {
+        targetUnitMap.splice(targetUnitMap.end(), tempTargetUnitMap);
+        return;
+    }
+
     for (UnitList::const_iterator iter = tempTargetUnitMap.begin(); iter != tempTargetUnitMap.end(); ++iter)
     {
         Unit* target = (*iter);
@@ -3467,8 +3485,8 @@ void Spell::cancel()
             if (m_spellInfo->HasAttribute(SPELL_ATTR_COOLDOWN_ON_EVENT))
                 m_caster->RemoveSpellCooldown(*m_spellInfo, true); // need to clear cooldown in client
 
+            // an interrupted channel stops like any other channel, without spell failure packets
             SendChannelUpdate(0);
-            SendInterrupted(SPELL_FAILED_INTERRUPTED);
             if (sendInterrupt)
                 SendCastResult(SPELL_FAILED_INTERRUPTED);
             break;
@@ -4722,29 +4740,43 @@ void Spell::SendChannelStart(uint32 duration)
     DiminishingGroup diminishGroup = DIMINISHING_NONE;
     DiminishingLevels diminishLevel = DIMINISHING_LEVEL_1;
 
+    // a channel that tracks its target has the caster as channel target only when nothing else is hit
+    bool const trackTarget = m_spellInfo->HasAttribute(SPELL_ATTR_EX_TRACK_TARGET_IN_CHANNEL);
+
     // select dynobject created by first effect if any
     if (m_spellInfo->Effect[EFFECT_INDEX_0] == SPELL_EFFECT_PERSISTENT_AREA_AURA)
         target = m_caster->GetDynObject(m_spellInfo->Id, EFFECT_INDEX_0);
     // select first not resisted target from target list for _0_ effect
     else if (!m_UniqueTargetInfo.empty())
     {
+        TargetList::const_iterator selected = m_UniqueTargetInfo.end();
         for (TargetList::const_iterator itr = m_UniqueTargetInfo.begin(); itr != m_UniqueTargetInfo.end(); ++itr)
         {
             if (((itr->effectHitMask & (1 << EFFECT_INDEX_0)) && itr->reflectResult == SPELL_MISS_NONE) || itr->targetGUID != m_caster->GetObjectGuid())
             {
-                // when immune, duration is already 0, still need to fetch data for caster
-                if (itr->diminishGroup > DIMINISHING_NONE && (itr->diminishDuration != duration || diminishLevel == DIMINISHING_LEVEL_IMMUNE))
+                if (selected == m_UniqueTargetInfo.end())
+                    selected = itr;
+                if (!trackTarget || itr->targetGUID != m_caster->GetObjectGuid())
                 {
-                    diminishDuration = itr->diminishDuration;
-                    diminishGroup = itr->diminishGroup;
-                    diminishLevel = itr->diminishLevel;
+                    selected = itr;
+                    break;
                 }
-                target = ObjectAccessor::GetUnit(*m_caster, itr->targetGUID);
-                if (m_spellInfo->EffectRadiusIndex[EFFECT_INDEX_0] != 0 &&
-                    (m_spellInfo->EffectApplyAuraName[EFFECT_INDEX_0] == SPELL_AURA_MOD_POSSESS || m_spellInfo->EffectApplyAuraName[EFFECT_INDEX_0] == SPELL_AURA_BIND_SIGHT))
-                    m_maxRange = GetSpellRadius(sSpellRadiusStore.LookupEntry(m_spellInfo->EffectRadiusIndex[EFFECT_INDEX_0]));
-                break;
             }
+        }
+
+        if (selected != m_UniqueTargetInfo.end())
+        {
+            // when immune, duration is already 0, still need to fetch data for caster
+            if (selected->diminishGroup > DIMINISHING_NONE && (selected->diminishDuration != duration || diminishLevel == DIMINISHING_LEVEL_IMMUNE))
+            {
+                diminishDuration = selected->diminishDuration;
+                diminishGroup = selected->diminishGroup;
+                diminishLevel = selected->diminishLevel;
+            }
+            target = ObjectAccessor::GetUnit(*m_caster, selected->targetGUID);
+            if (m_spellInfo->EffectRadiusIndex[EFFECT_INDEX_0] != 0 &&
+                (m_spellInfo->EffectApplyAuraName[EFFECT_INDEX_0] == SPELL_AURA_MOD_POSSESS || m_spellInfo->EffectApplyAuraName[EFFECT_INDEX_0] == SPELL_AURA_BIND_SIGHT))
+                m_maxRange = GetSpellRadius(sSpellRadiusStore.LookupEntry(m_spellInfo->EffectRadiusIndex[EFFECT_INDEX_0]));
         }
     }
     else if (!m_UniqueGOTargetInfo.empty())
@@ -4804,7 +4836,7 @@ void Spell::SendChannelStart(uint32 duration)
                 if (itr->targetGUID == target->GetObjectGuid()) // already set as first
                     continue;
 
-                if (((itr->effectHitMask & (1 << EFFECT_INDEX_0)) && itr->reflectResult == SPELL_MISS_NONE) || itr->targetGUID != m_caster->GetObjectGuid())
+                if (((itr->effectHitMask & (1 << EFFECT_INDEX_0)) && itr->reflectResult == SPELL_MISS_NONE && !trackTarget) || itr->targetGUID != m_caster->GetObjectGuid())
                 {
                     ++hit;
                     data << itr->targetGUID;
@@ -8357,7 +8389,7 @@ float Spell::GetCone()
 
 void Spell::ProcReflectProcs(TargetInfo& targetInfo)
 {
-    if (!m_caster)
+    if (!m_caster || m_spellInfo->HasAttribute(SPELL_ATTR_EX3_SUPPRESS_TARGET_PROCS))
         return;
 
     Unit* target = m_caster->GetObjectGuid() == targetInfo.targetGUID ? m_caster : ObjectAccessor::GetUnit(*m_trueCaster, targetInfo.targetGUID);

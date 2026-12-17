@@ -826,6 +826,14 @@ struct BGData
     bool m_needSave;                                        ///< true, if saved to DB fields modified after prev. save (marked as "saved" above)
 };
 
+struct ForcedSpeedChange
+{
+    ObjectGuid guid;                                        // unit the order is for: this player, or a unit it controlled when it was sent
+    uint32 counter;
+    UnitMoveType moveType;
+    float rate;
+};
+
 struct TradeStatusInfo
 {
     TradeStatusInfo() : Status(TRADE_STATUS_BUSY), TraderGuid(), Result(EQUIP_ERR_OK),
@@ -1513,7 +1521,7 @@ class Player : public Unit
         void SendSupercededSpell(uint32 oldSpell, uint32 newSpell) const;
         void SendRemovedSpell(uint32 spellId) const;
         bool addSpell(uint32 spell_id, bool active, bool learning, bool dependent, bool disabled);
-        void learnSpell(uint32 spell_id, bool dependent, bool talent = false);
+        void learnSpell(uint32 spell_id, bool dependent);
         void removeSpell(uint32 spell_id, bool disabled = false, bool learn_low_rank = true, bool sendUpdate = true);
         void resetSpells();
         void learnDefaultSpells();
@@ -2169,7 +2177,7 @@ class Player : public Unit
 
         void SetPhaseMask(uint32 newPhaseMask) override; // overwrite Unit::SetPhaseMask
 
-        uint8 m_forced_speed_changes[MAX_MOVE_TYPE];
+        std::vector<ForcedSpeedChange> m_forcedSpeedChanges[MAX_MOVE_TYPE];
 
         bool HasAtLoginFlag(AtLoginFlags f) const { return (m_atLoginFlags & f) != 0; }
         void SetAtLoginFlag(AtLoginFlags f) { m_atLoginFlags |= f; }

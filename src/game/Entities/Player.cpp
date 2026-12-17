@@ -612,9 +612,6 @@ Player::Player(WorldSession* session): Unit(), m_taxiTracker(*this), m_mover(thi
     m_resetTalentsTime = 0;
     m_itemUpdateQueueBlocked = false;
 
-    for (unsigned char& m_forced_speed_change : m_forced_speed_changes)
-        m_forced_speed_change = 0;
-
     m_stableSlots = 0;
 
     /////////////////// Instance System /////////////////////
@@ -2886,12 +2883,23 @@ void Player::GiveLevel(uint32 level)
     PlayerClassLevelInfo classInfo;
     sObjectMgr.GetPlayerClassLevelInfo(plClass, level, &classInfo);
 
+    // health and mana gains: base value plus the bonus of the base stamina and intellect, without items and auras
+    const float oldHealth = GetCreateHealth() + Unit::GetHealthBonusFromStamina(GetCreateStat(STAT_STAMINA));
+    const float newHealth = classInfo.basehealth + Unit::GetHealthBonusFromStamina(info.stats[STAT_STAMINA]);
+    float oldMana = 0.0f;
+    float newMana = 0.0f;
+    if (classInfo.basemana)                                 // classes without mana get nothing from intellect
+    {
+        oldMana = GetCreateMana() + Unit::GetManaBonusFromIntellect(GetCreateStat(STAT_INTELLECT));
+        newMana = classInfo.basemana + Unit::GetManaBonusFromIntellect(info.stats[STAT_INTELLECT]);
+    }
+
     // send levelup info to client
     WorldPacket data(SMSG_LEVELUP_INFO, (4 + 4 + MAX_POWERS * 4 + MAX_STATS * 4));
     data << uint32(level);
-    data << uint32(int32(classInfo.basehealth) - int32(GetCreateHealth()));
+    data << uint32(int32(newHealth) - int32(oldHealth));
     // for(int i = 0; i < MAX_POWERS; ++i)                  // Powers loop (0-6)
-    data << uint32(int32(classInfo.basemana)   - int32(GetCreateMana()));
+    data << uint32(int32(newMana)   - int32(oldMana));
     data << uint32(0);
     data << uint32(0);
     data << uint32(0);
@@ -3704,7 +3712,7 @@ bool Player::IsNeedCastPassiveLikeSpellAtLearn(SpellEntry const* spellInfo) cons
     return need_cast && (!spellInfo->CasterAuraState || HasAuraState(AuraState(spellInfo->CasterAuraState)));
 }
 
-void Player::learnSpell(uint32 spell_id, bool dependent, bool talent)
+void Player::learnSpell(uint32 spell_id, bool dependent)
 {
     PlayerSpellMap::iterator itr = m_spells.find(spell_id);
 
@@ -3721,8 +3729,8 @@ void Player::learnSpell(uint32 spell_id, bool dependent, bool talent)
         GetSession()->SendPacket(data);
     }
 
-    // learn all disabled higher ranks (recursive) - skip for talent spells
-    if (disabled || talent)
+    // learn all disabled higher ranks (recursive), also for a talent spell, which is never disabled itself
+    if (disabled || GetTalentSpellPos(spell_id))
     {
         SpellChainMapNext const& nextMap = sSpellMgr.GetSpellChainNext();
         for (SpellChainMapNext::const_iterator i = nextMap.lower_bound(spell_id); i != nextMap.upper_bound(spell_id); ++i)
@@ -3839,23 +3847,30 @@ void Player::removeSpell(uint32 spell_id, bool disabled, bool learn_low_rank, bo
             if (learn_low_rank)
                 learnSpell(prev_id, false);
         }
-        // if ranked non-stackable spell: need activate lesser rank and update dependence state
-        else if (cur_active && nextId == spell_id)
+        // if ranked spell: need update dependence state of lesser rank if this spell replaced it in spellbook or if lower ranks are kept,
+        // and activate it if this spell replaced it
+        else if (cur_active && (nextId == spell_id || learn_low_rank))
         {
             // need manually update dependence state (learn spell ignore like attempts)
             PlayerSpellMap::iterator prev_itr = m_spells.find(prev_id);
-            if (prev_itr != m_spells.end())
+            if (prev_itr != m_spells.end() && prev_itr->second.state != PLAYERSPELL_REMOVED)
             {
                 PlayerSpell& spell = prev_itr->second;
-                if (spell.dependent != cur_dependent)
+
+                // dependent spells are not saved: lesser rank stays dependent only if this spell was, or another known spell has it as previous rank
+                bool dependent = cur_dependent;
+                for (SpellChainMapNext::const_iterator next_itr = nextMap.lower_bound(prev_id); !dependent && next_itr != nextMap.upper_bound(prev_id); ++next_itr)
+                    dependent = HasSpell(next_itr->second);
+
+                if (spell.dependent != dependent)
                 {
-                    spell.dependent = cur_dependent;
+                    spell.dependent = dependent;
                     if (spell.state != PLAYERSPELL_NEW)
                         spell.state = PLAYERSPELL_CHANGED;
                 }
 
                 // now re-learn if need re-activate
-                if (cur_active && !spell.active && learn_low_rank)
+                if (cur_active && !spell.active && learn_low_rank && nextId == spell_id)
                 {
                     if (addSpell(prev_id, true, false, spell.dependent, spell.disabled))
                     {
@@ -4248,6 +4263,18 @@ TrainerSpellState Player::GetTrainerSpellState(TrainerSpell const* trainer_spell
     if (HasSpell(trainer_spell->spell))
         return TRAINER_SPELL_GRAY;
 
+    // a spell cast to teach other spells is known when all of them are known
+    if (trainer_spell->IsCastable())
+    {
+        bool knowsAllLearnedSpells = true;
+        for (uint32 learnedSpell : trainer_spell->learnedSpell)
+            if (trainer_spell->spell != learnedSpell && !HasSpell(learnedSpell))
+                knowsAllLearnedSpells = false;
+
+        if (knowsAllLearnedSpells)
+            return TRAINER_SPELL_GRAY;
+    }
+
     // check race/class requirement
     if (!IsSpellFitByClassAndRace(trainer_spell->spell))
         return TRAINER_SPELL_RED;
@@ -4259,13 +4286,8 @@ TrainerSpellState Player::GetTrainerSpellState(TrainerSpell const* trainer_spell
         if (GetLevel() < reqLevel)
             return TRAINER_SPELL_RED;
     
-    bool hasLearnSpellEffect = trainer_spell->learnedSpell.size() > 1;
-    bool knowsAllLearnedSpells = true;
     for (uint32 learnedSpell : trainer_spell->learnedSpell)
     {
-        if (trainer_spell->spell != learnedSpell && !HasSpell(learnedSpell))
-            knowsAllLearnedSpells = false;
-
         if (SpellChainNode const* spell_chain = sSpellMgr.GetSpellChainNode(learnedSpell))
         {
             // check prev.rank requirement
@@ -4291,9 +4313,6 @@ TrainerSpellState Player::GetTrainerSpellState(TrainerSpell const* trainer_spell
         if (sSpellMgr.IsPrimaryProfessionFirstRankSpell(spell->Id) && GetFreePrimaryProfessionPoints() == 0)
             return TRAINER_SPELL_GREEN_DISABLED;
     }
-
-    if (hasLearnSpellEffect && knowsAllLearnedSpells)
-        return TRAINER_SPELL_GRAY;
 
     // check skill requirement
     if (!prof || GetSession()->GetSecurity() < AccountTypes(sWorld.getConfig(CONFIG_UINT32_TRADE_SKILL_GMIGNORE_SKILL)))
@@ -5531,6 +5550,16 @@ inline int SkillGainChance(uint32 SkillValue, uint32 GrayLevel, uint32 GreenLeve
     return sWorld.getConfig(CONFIG_UINT32_SKILL_CHANCE_ORANGE) * 10;
 }
 
+// 100% up to the yellow level of the recipe, then down linearly to 0% at its grey level
+inline int CraftSkillGainChance(uint32 SkillValue, uint32 GrayLevel, uint32 YellowLevel)
+{
+    if (SkillValue >= GrayLevel)
+        return 0;
+    if (SkillValue <= YellowLevel)
+        return 1000;
+    return (GrayLevel - SkillValue) * 1000 / (GrayLevel - YellowLevel);
+}
+
 bool Player::UpdateCraftSkill(uint32 spellid)
 {
     DEBUG_LOG("UpdateCraftSkill spellid %d", spellid);
@@ -5554,9 +5583,8 @@ bool Player::UpdateCraftSkill(uint32 spellid)
 
             uint32 craft_skill_gain = sWorld.getConfig(CONFIG_UINT32_SKILL_GAIN_CRAFTING);
 
-            return UpdateSkillPro(skill->skillId, SkillGainChance(SkillValue,
+            return UpdateSkillPro(skill->skillId, CraftSkillGainChance(SkillValue,
                                   skill->max_value,
-                                  (skill->max_value + skill->min_value) / 2,
                                   skill->min_value),
                                   craft_skill_gain);
         }
@@ -13635,13 +13663,19 @@ void Player::FailQuest(Quest const* quest)
 {
     uint32 questId = quest->GetQuestId();
 
+    // only a quest in the quest log can fail: a quest not taken or already rewarded keeps its status,
+    // and the timer of a timed quest no longer in the quest log just stops
+    uint16 log_slot = FindQuestSlot(questId);
+    if (log_slot >= MAX_QUEST_LOG_SIZE)
+    {
+        RemoveTimedQuest(questId);
+        return;
+    }
+
     SetQuestStatus(questId, QUEST_STATUS_FAILED);
 
-    uint16 log_slot = FindQuestSlot(questId);
-
     // only the state changes in the quest log: the client does not read the time of a failed quest
-    if (log_slot < MAX_QUEST_LOG_SIZE)
-        SetQuestSlotState(log_slot, QUEST_STATE_FAIL);
+    SetQuestSlotState(log_slot, QUEST_STATE_FAIL);
 
     if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAG_TIMED))
     {
@@ -15787,6 +15821,10 @@ void Player::_LoadAuras(std::unique_ptr<QueryResult> queryResult, uint32 timedif
                 continue;
             }
 
+            // passive auras are not saved: their source (spell, talent, item, form) applies them again
+            if (IsPassiveSpell(spellproto))
+                continue;
+
             if (remaintime != -1 && (spellproto->HasAttribute(SPELL_ATTR_EX4_AURA_EXPIRES_OFFLINE) || !IsPositiveSpell(spellproto)))
             {
                 if (remaintime / IN_MILLISECONDS <= int32(timediff))
@@ -16211,6 +16249,10 @@ void Player::_LoadQuestStatus(std::unique_ptr<QueryResult> queryResult)
 
                 questStatusData.m_rewarded = (fields[2].GetUInt8() > 0);
                 questStatusData.m_explored = (fields[3].GetUInt8() > 0);
+
+                // once rewarded, a quest that is not repeatable stays complete, whatever status was saved for it
+                if (questStatusData.m_rewarded && !pQuest->IsRepeatable())
+                    questStatusData.m_status = QUEST_STATUS_COMPLETE;
 
                 time_t quest_time = time_t(fields[4].GetUInt64());
 
@@ -17266,6 +17308,8 @@ void Player::_SaveQuestStatus()
 
     static SqlStatementID updateQuestStatus ;
 
+    static SqlStatementID deleteQuestStatus ;
+
     // we don't need transactions here.
     for (auto& mQuestStatu : mQuestStatus)
     {
@@ -17297,8 +17341,14 @@ void Player::_SaveQuestStatus()
             case QUEST_CHANGED :
             {
                 Quest const* quest = sObjectMgr.GetQuestTemplate(mQuestStatu.first);
+                // an auto-complete quest is stored only while rewarded: its row is deleted, and inserted again if the quest is rewarded
                 if (quest->IsAutoComplete() && !questStatus.m_rewarded)
+                {
+                    SqlStatement stmt = CharacterDatabase.CreateStatement(deleteQuestStatus, "DELETE FROM character_queststatus WHERE guid = ? AND quest = ?");
+                    stmt.PExecute(GetGUIDLow(), mQuestStatu.first);
+                    questStatus.uState = QUEST_NEW;
                     continue;
+                }
 
                 SqlStatement stmt = CharacterDatabase.CreateStatement(updateQuestStatus, "UPDATE character_queststatus SET status = ?,rewarded = ?,explored = ?,timer = ?,"
                                     "mobcount1 = ?,mobcount2 = ?,mobcount3 = ?,mobcount4 = ?,itemcount1 = ?,itemcount2 = ?,itemcount3 = ?,itemcount4 = ?  WHERE guid = ? AND quest = ?");
@@ -19624,6 +19674,18 @@ void Player::ForgetClientObjects()
     m_pendingOutOfRange.clear();
     m_pendingItemCreations.clear();
     m_clientUpdate.Clear();
+
+    // the speed orders sent so far are never acked: each unit takes the speed of its last order, sent with its creation
+    for (auto& speedChanges : m_forcedSpeedChanges)
+    {
+        for (ForcedSpeedChange const& speedChange : speedChanges)
+        {
+            Unit* unit = speedChange.guid == GetObjectGuid() ? this : GetMap()->GetUnit(speedChange.guid);
+            if (unit)
+                unit->ApplySpeedRate(speedChange.moveType, speedChange.rate);
+        }
+        speedChanges.clear();
+    }
 }
 
 void Player::GetObjectsNotMetByCameraVisit(GuidVector& guids) const
@@ -21958,7 +22020,7 @@ void Player::LearnTalent(uint32 talentId, uint32 talentRank)
         return;
 
     // learn! (other talent ranks will unlearned at learning)
-    learnSpell(spellid, false, true);
+    learnSpell(spellid, false);
     DETAIL_LOG("TalentID: %u Rank: %u Spell: %u\n", talentId, talentRank, spellid);
 }
 
