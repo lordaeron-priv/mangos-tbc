@@ -76,6 +76,22 @@ ChatCommand* ChatHandler::getCommandTable()
         { nullptr,          0,                  false, nullptr,                                        "", nullptr }
     };
 
+    static ChatCommand configCommandTable[] =
+    {
+        { "list",           SEC_CONSOLE,        true,  &ChatHandler::HandleConfigListCommand,          "", nullptr },
+        { "set",            SEC_CONSOLE,        true,  &ChatHandler::HandleConfigSetCommand,           "", nullptr },
+        { "show",           SEC_CONSOLE,        true,  &ChatHandler::HandleConfigShowCommand,          "", nullptr },
+        { nullptr,          0,                  false, nullptr,                                        "", nullptr }
+    };
+
+    static ChatCommand customCommandTable[] =
+    {
+        { "list",           SEC_CONSOLE,        true,  &ChatHandler::HandleCustomListCommand,          "", nullptr },
+        { "off",            SEC_CONSOLE,        true,  &ChatHandler::HandleCustomOffCommand,           "", nullptr },
+        { "on",             SEC_CONSOLE,        true,  &ChatHandler::HandleCustomOnCommand,            "", nullptr },
+        { nullptr,          0,                  false, nullptr,                                        "", nullptr }
+    };
+
     static ChatCommand accountCommandTable[] =
     {
         { "characters",     SEC_ADMINISTRATOR,  true,  &ChatHandler::HandleAccountCharactersCommand,   "", nullptr },
@@ -1006,7 +1022,9 @@ ChatCommand* ChatHandler::getCommandTable()
         { "guid",           SEC_GAMEMASTER,     false, &ChatHandler::HandleGUIDCommand,                "", nullptr },
         { "help",           SEC_PLAYER,         true,  &ChatHandler::HandleHelpCommand,                "", nullptr },
         { "itemmove",       SEC_GAMEMASTER,     false, &ChatHandler::HandleItemMoveCommand,            "", nullptr },
+        { "config",         SEC_CONSOLE,        true,  nullptr,                                        "", configCommandTable   },
         { "cooldown",       SEC_ADMINISTRATOR,  false, nullptr,                                        "", cooldownCommandTable },
+        { "custom",         SEC_CONSOLE,        true,  nullptr,                                        "", customCommandTable   },
         { "unlearn",        SEC_ADMINISTRATOR,  false, &ChatHandler::HandleUnLearnCommand,             "", nullptr },
         { "distance",       SEC_ADMINISTRATOR,  false, &ChatHandler::HandleGetDistanceCommand,         "", nullptr },
         { "los",            SEC_ADMINISTRATOR,  false, &ChatHandler::HandleGetLosCommand,              "", nullptr },
@@ -3558,6 +3576,26 @@ bool CliHandler::isAvailable(ChatCommand const& cmd) const
     return GetAccessLevel() >= (AccountTypes)cmd.SecurityLevel;
 }
 
+std::vector<std::string> CliHandler::GetCommandNames()
+{
+    std::vector<std::string> names;
+    std::function<void(ChatCommand const*, std::string const&)> const add = [&](ChatCommand const* table, std::string const& before)
+    {
+        for (; table->Name; ++table)
+        {
+            if (!*table->Name || !isAvailable(*table))
+                continue;
+
+            std::string const name = before + table->Name;
+            names.push_back(name);
+            if (table->ChildCommands)
+                add(table->ChildCommands, name + " ");
+        }
+    };
+    add(getCommandTable(), "");
+    return names;
+}
+
 void CliHandler::SendSysMessage(const char* str)
 {
     m_print(str);
@@ -4170,9 +4208,8 @@ bool ChatHandler::HandleServerLogFilterCommand(char* args)
     if (!*args)
     {
         SendSysMessage(LANG_LOG_FILTERS_STATE_HEADER);
-        for (int i = 0; i < LOG_FILTER_COUNT; ++i)
-            if (*logFilterData[i].name)
-                PSendSysMessage("  %-20s = %s", logFilterData[i].name, GetOnOffStr(sLog.HasLogFilter(1 << i)));
+        for (LogFilterData const& data : logFilterData)
+            PSendSysMessage("  %-20s = %s", data.name, GetOnOffStr(sLog.HasLogFilter(data.filter)));
         return true;
     }
 
@@ -4196,15 +4233,12 @@ bool ChatHandler::HandleServerLogFilterCommand(char* args)
     }
 
     size_t _len = strlen(filtername);
-    for (int i = 0; i < LOG_FILTER_COUNT; ++i)
+    for (LogFilterData const& data : logFilterData)
     {
-        if (!*logFilterData[i].name)
-            continue;
-
-        if (!strncmp(filtername, logFilterData[i].name, _len))
+        if (!strncmp(filtername, data.name, _len))
         {
-            sLog.SetLogFilter(LogFilters(1 << i), value);
-            PSendSysMessage("  %-20s = %s", logFilterData[i].name, GetOnOffStr(value));
+            sLog.SetLogFilter(data.filter, value);
+            PSendSysMessage("  %-20s = %s", data.name, GetOnOffStr(value));
             return true;
         }
     }

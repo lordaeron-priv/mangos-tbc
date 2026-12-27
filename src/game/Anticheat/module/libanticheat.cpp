@@ -9,6 +9,7 @@
 #include "config.hpp"
 
 #include "Policies/Singleton.h"
+#include "SystemConfig.h"
 #include "World/World.h"
 #include "Entities/Player.h"
 #include "Server/WorldSession.h"
@@ -192,7 +193,9 @@ void CleanupFingerprintHistoryCallback(QueryResult *result, uint32 fingerprint)
 
         LoginDatabase.BeginTransaction();
 
-        auto prune = LoginDatabase.CreateStatement(pruneLog, "DELETE FROM system_fingerprint_usage WHERE fingerprint = ? ORDER BY `time` ASC LIMIT ?");
+        auto prune = LoginDatabase.CreateStatement(pruneLog,
+            "DELETE FROM system_fingerprint_usage WHERE id IN (SELECT id FROM "
+            "(SELECT id FROM system_fingerprint_usage WHERE fingerprint = ? ORDER BY `time` ASC LIMIT ?) AS oldest)");
 
         prune.addUInt32(fingerprint);
         prune.addUInt32(pruneCount - history);
@@ -231,8 +234,8 @@ namespace NamreebAnticheat
 {
 void AnticheatLib::Reload()
 {
-    if (!sAnticheatConfig.SetSource(_LIB_ANTICHEAT_CONFIG, "Anticheat_"))
-        sLog.outError("[Anticheat] Could not find configuration file %s.", _LIB_ANTICHEAT_CONFIG);
+    if (!sAnticheatConfig.SetSource(_ANTICHEAT_CONFIG, "Anticheat_"))
+        sLog.outError("[Anticheat] Its settings cannot be read: %s", sAnticheatConfig.GetError().c_str());
 
     // the configuration setting must be loaded before the database data because the current config settings
     // will affect how the database data is interpreted (i.e. normalization of antispam blacklist entries)

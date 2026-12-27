@@ -22,6 +22,7 @@
 
 #include "Common.h"
 #include "Database/DatabaseEnv.h"
+#include "Database/WorldContent.h"
 #include "RealmList.h"
 
 #include "Config/Config.h"
@@ -31,17 +32,19 @@
 #include "revision.h"
 #include "revision_sql.h"
 #include "Util/Util.h"
-#include "Network/AsyncListener.hpp"
+
+#include <cm/net/Server.h>
 
 #include <openssl/opensslv.h>
 #include <openssl/crypto.h>
 #include <openssl/provider.h>
+#include <cm/paths/Paths.h>
+#include <filesystem>
 #include <openssl/err.h>
 
 #include <boost/program_options.hpp>
 #include <boost/version.hpp>
 #include <boost/thread.hpp>
-#include <boost/filesystem.hpp>
 
 #include <iostream>
 #include <string>
@@ -50,6 +53,9 @@
 
 #ifdef _WIN32
 #include "Platform/ServiceWin32.h"
+#ifdef _MSC_VER
+#include "Platform/WheatyExceptionReport.h"
+#endif
 char serviceName[] = "realmd";
 char serviceLongName[] = "MaNGOS realmd service";
 char serviceDescription[] = "Massive Network Game Object Server";
@@ -75,14 +81,22 @@ DatabaseType LoginDatabase;                                 // Accessor to the r
 
 boost::asio::io_context context;
 
+extern std::string_view const ConfigDocumentation;           // the text of the .conf.dist file, added by CMake
+
 // Launch the realm server
 int main(int argc, char* argv[])
 {
-    std::string configFile, serviceParameter;
+    std::string configFile, serviceParameter, settingsPart, otherDatabase;
+    std::vector<std::string> newSettings;
 
     boost::program_options::options_description desc("Allowed options");
     desc.add_options()
     ("config,c", boost::program_options::value<std::string>(&configFile)->default_value(_REALMD_CONFIG), "configuration file")
+    ("show", "print where the settings come from and those that were changed, and exit")
+    ("settings", boost::program_options::value<std::string>(&settingsPart)->implicit_value(""), "print the settings that have this text in their name, and exit")
+    ("set", boost::program_options::value<std::vector<std::string>>(&newSettings), "change a setting, name=value, and exit")
+    ("reset", "give all the settings their default values, and exit")
+    ("use", boost::program_options::value<std::string>(&otherDatabase), "use this database of settings instead, made when it is not there")
     ("version,v", "print version and exit")
 #ifdef _WIN32
     ("s", boost::program_options::value<std::string>(&serviceParameter), "<run, install, uninstall> service");
@@ -125,12 +139,25 @@ int main(int argc, char* argv[])
     }
 #endif
 
-    if (!sConfig.SetSource(configFile, "Realmd_"))
+    bool const isCommand = vm.count("show") || vm.count("settings") || vm.count("set") || vm.count("reset");
+    bool const isConfigured = sConfig.SetServerSource(configFile, !vm["config"].defaulted(), otherDatabase, "Realmd_", ConfigDocumentation, !isCommand);
+
+    if (vm.count("reset"))                                   // even when the settings cannot be used
+        return sConfig.RunReset() ? 0 : 1;
+
+    if (!isConfigured)
     {
-        sLog.outError("Could not find configuration file %s.", configFile.c_str());
+        sLog.outError("%s", sConfig.GetError().c_str());
         Log::WaitBeforeContinueIfNeed();
         return 1;
     }
+
+    if (isCommand)
+        return sConfig.RunCommands(newSettings, vm.count("settings") ? &settingsPart : nullptr, vm.count("show")) ? 0 : 1;
+
+#if defined(_WIN32) && defined(_MSC_VER)
+    WheatyExceptionReport::SetLogsDir(sConfig.GetStringDefault("LogsDir").c_str());
+#endif
 
 #ifndef _WIN32                                               // posix daemon commands need apply after config read
     if (vm.count("s"))
@@ -138,6 +165,10 @@ int main(int argc, char* argv[])
         switch (::tolower(serviceParameter[0]))
         {
             case 'r':
+                // before the first use of sLog: its threads would not follow
+                // while there is a terminal, and time: who starts the daemon does not wait long
+                if (!DatabaseContent::PrepareAccounts(false))
+                    return 1;
                 startDaemon();
                 break;
             case 's':
@@ -163,7 +194,7 @@ int main(int argc, char* argv[])
     sLog.outString("Built on %s at %s", __DATE__, __TIME__);
     sLog.outString("Built for %s", _ENDIAN_PLATFORM);
     sLog.outString("Using commit hash(%s) committed on %s", REVISION_ID, REVISION_DATE);
-    sLog.outString("Using configuration file %s.", configFile.c_str());
+    sConfig.LogOrigin();
 
     // Check the version of the configuration file
     uint32 confVersion = sConfig.GetIntDefault("ConfVersion", 0);
@@ -180,8 +211,9 @@ int main(int argc, char* argv[])
     DETAIL_LOG("%s (Library: %s)", OPENSSL_VERSION_TEXT, OpenSSL_version(OPENSSL_VERSION));
     // Load OpenSSL 3.0+ providers
 #ifdef _WIN32
-    // For bundled OpenSSL library
-    OSSL_PROVIDER_set_default_search_path(nullptr, boost::filesystem::current_path().string().c_str());
+    // For bundled OpenSSL library: in the current folder, or beside this program
+    std::filesystem::path const legacyModule = std::filesystem::absolute(cm::paths::find("legacy.dll"));
+    OSSL_PROVIDER_set_default_search_path(nullptr, legacyModule.parent_path().string().c_str());
 #endif
     OSSL_PROVIDER* openssl_legacy = OSSL_PROVIDER_load(nullptr, "legacy");
     if (!openssl_legacy)
@@ -201,12 +233,19 @@ int main(int argc, char* argv[])
     sLog.outString("<Ctrl-C> to stop.");
 
     // Reserve the listening port first, so that an instance which cannot open it stops before touching the PID file and the database
-    auto const listener = MaNGOS::AsyncListener<AuthSocket>::Create(context,
-            sConfig.GetStringDefault("BindIP", "0.0.0.0"),
-            sConfig.GetIntDefault("RealmServerPort", DEFAULT_REALMSERVER_PORT)
-    );
-    if (!listener)
+    // Nobody is accepted before the network threads run
+    cm::net::ServerOptions options;
+    options.max_connections = cm::net::allow_many_connections() / 4 * 3; // the others: database, logs
+    options.problem = [](std::string_view text) { sLog.outError("Network: %s", std::string(text).c_str()); };
+
+    cm::net::Server listener(context.get_executor(), [](std::shared_ptr<cm::net::Connection> connection) -> boost::asio::awaitable<void>
     {
+        AuthSocket socket(std::move(connection));
+        co_await socket.Run();
+    }, options);
+    if (auto const place = listener.listen(sConfig.GetStringDefault("BindIP", "0.0.0.0"), sConfig.GetIntDefault("RealmServerPort", DEFAULT_REALMSERVER_PORT)); !place)
+    {
+        sLog.outError("Realm server: %s", place.error().c_str());
         Log::WaitBeforeContinueIfNeed();
         return 1;
     }
@@ -250,7 +289,6 @@ int main(int argc, char* argv[])
     LoginDatabase.CommitTransaction();
 
     uint32 networkThreadCount = sConfig.GetIntDefault("ListenerThreads", 1);
-    listener->Start();
 
     std::vector<std::thread> threads;
     for (uint32 i = 0; i < networkThreadCount; ++i)
@@ -373,6 +411,9 @@ bool StartDB()
         sLog.outError("Database not specified");
         return false;
     }
+
+    if (!DatabaseContent::PrepareAccounts(true))
+        return false;
 
     sLog.outString("Login Database total connections: %i", 1 + 1);
 
