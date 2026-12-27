@@ -22,7 +22,9 @@
 #
 bin
 build
+build-*/
 build_linux
+watchdog.log
 tags
 TAGS
 win
